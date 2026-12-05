@@ -22,7 +22,7 @@ editors not probed): 24, 73, and 135 registered commands, against 24, 72, and 13
   `ReferenceImage.opacity` becomes `optional`.
 
 kicaddy uses none of the changed messages: its corpus (`tools/corpus.py`, 10/10) and `tools/daemon_check.py`
-(72/72) pass on this build with kicaddy 0.5.10.
+(72/72) pass on this build with kicaddy 0.5.10 and 0.6.0.
 
 ## Reading the tables
 
