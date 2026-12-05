@@ -7,7 +7,15 @@ example: `skill://kicaddy/examples/daisy_seed3.json`, a 40-pin module) and run
 `kicaddy symbol table.json … --dir <project dir>`, where the project dir is the `build.py` directory or its
 `--out` dir. It merges the symbol into `<library>.kicad_sym` there, adds the library to that directory's
 `sym-lib-table`, loads it through KiCad, and prints its pin offsets as `kicaddy pins` does. Place it as
-`library:name`; `kicaddy pins --dir <project dir> library:name` reprints the offsets later. Table keys:
+`library:name`; `kicaddy pins --dir <project dir> library:name` reprints the offsets later.
+
+A library symbol that is close but not right (a stock one with a pin to change, say) is copied instead:
+`kicaddy symbol --copy Timer:NE555P mylib:NE555P_custom --dir <project dir>` (repeatable, and combinable with
+tables) writes it into `mylib.kicad_sym` under the new name; a derived symbol brings the symbols it is derived
+from under their own names. Change the copy in a `kicaddy_edit` batch with `project.library_symbol`
+(`skill://kicaddy/edit.md`).
+
+Table keys:
 - `library`, `name` (required): letters, digits, `_ . + -`. A library name already in `sym-lib-table`
   with another file is refused.
 - `reference` (default `U`), `value` (default `name`), `footprint`, `datasheet`, `description`, and

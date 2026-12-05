@@ -1,6 +1,6 @@
 {
   "name": "kicaddy",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Headless KiCad schematic building for pi / oh-my-pi agents: a Python engine on KiCad's IPC API and the kicaddy skill",
   "license": "MIT",
   "author": "Jim Battin",

@@ -11,12 +11,16 @@ batch, and `check` compares that with the snapshot after it. Pure Python: no pro
     connect    {pin: target}      pin "REF.PIN" joins target: a "REF.PIN", an existing net name, or a new net name
     disconnect [pin]              pin leaves its net (becomes unconnected)
     rename     {old: new}         full net names, as `kicaddy_query nets` prints them
+    add_pins   [pin]              new pins of an existing component (a library symbol edit), each on a net of
+                                 its own unless `connect` names it
+    remove_pins [pin]             pins that no longer exist (removed from the library symbol); they leave their net
 """
 
 from typing import NamedTuple
 
 AUTO_PREFIXES = ("Net-(", "unconnected-(")
-EXPECT_KEYS = {"add": dict, "remove": list, "values": dict, "connect": dict, "disconnect": list, "rename": dict}
+EXPECT_KEYS = {"add": dict, "remove": list, "values": dict, "connect": dict, "disconnect": list, "rename": dict,
+               "add_pins": list, "remove_pins": list}
 ANY = "*"  # expected name of a net merged from two named nets: either name is accepted
 
 
@@ -157,6 +161,17 @@ def expected(before, expect):
             raise ValueError(f"values: no component {ref}")
         components[ref] = value
 
+    for pin in expect.get("remove_pins", []):
+        net = holding(pin)
+        if net is None:
+            raise ValueError(f"remove_pins: {pin} is in no net")
+        net["pins"].discard(pin)
+    for pin in expect.get("add_pins", []):
+        if "." not in pin or _ref(pin) not in components:
+            raise ValueError(f"add_pins: {pin} is not REF.PIN of a component")
+        if holding(pin) is not None:
+            raise ValueError(f"add_pins: {pin} already exists")
+        nets.append({"name": None, "orig": None, "pins": {pin}})
     for pin in expect.get("disconnect", []):
         net = holding(pin)
         if net is None:

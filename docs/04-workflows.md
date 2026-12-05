@@ -279,6 +279,31 @@ The dry run returned the change report without touching the board. The real run 
 already on nets (`Net-(J1-Pin_1)`, `/LED_A`, `Net-(D1-K)`). New footprints land clustered near the origin (1.8 mm
 to 6.1 mm here) and must be moved.
 
+On `10.99.0-7200`, `UpdateBoardFromSchematic` does the same without the netlist file (`kicaddy_board` and
+`kicaddy board` use it):
+
+```python
+from common.commands import annotation_commands_pb2 as ann
+
+settings = ann.ForwardAnnotationSettings(match_mode=ann.AMM_UUID, update_footprints=True, update_fields=True)
+r = call(ann.UpdateBoardFromSchematic(board=pcb, schematic=sch, settings=settings))
+# r.error_count, r.warning_count, r.new_footprint_count, r.report (one English line per action)
+call(project.SaveDocument(document=pcb))
+```
+
+On the NE555 blinker with a footprint on every part: 9 footprints added in a group 1 to 17 mm from the origin,
+every pad on its net; a second call changed nothing. A changed value, a changed footprint, a part flagged
+`exclude_from_board` (its footprint is kept, and removed with `delete_extra_footprints`) and a removed symbol
+were all applied. Behaviours a client has to handle:
+
+- A symbol with no footprint or a footprint KiCad cannot find is an error (`No footprint defined for symbol R1.`,
+  `Cannot add R1 (no footprint assigned).`, `Cannot update R3 (footprint '…' not found).`), but the other changes
+  are still applied, and a part whose new footprint is not found gets the `Do not place` attribute. kicaddy saves
+  nothing when `error_count` is not 0.
+- With `dry_run`, a changed footprint is also reported as `Add C2 'Do not place' fabrication attribute.`, which
+  the real update does not do. kicaddy runs the real update and closes the board without saving instead.
+- `CloseDocument` on the board discards unsaved changes; the next `OpenDocument` reads the file again.
+
 ### Move footprints
 
 A `FootprintInstance` stores pads, graphics, fields, and texts in `definition.items` in **absolute board
@@ -384,7 +409,7 @@ coordinates, ignored `field_mask`, closing without saving, shutdown leftovers) a
 
 | Behavior | Evidence | Handling |
 |---|---|---|
-| Updating a schematic symbol with its `definition` included makes ERC warn `Symbol 'R' doesn't match copy in library 'Device'` | Warning for every updated symbol; gone after save and `RevertDocument`; never appeared in `kicad-cli sch erc` on the saved file | Clear `definition` before `UpdateItems` on a `SchematicSymbolInstance` |
+| Updating a schematic symbol with its `definition` included makes ERC warn `Symbol 'R' doesn't match copy in library 'Device'` | Warning for every updated symbol; gone after save and `RevertDocument`; never appeared in `kicad-cli sch erc` on the saved file | Clear `definition` before `UpdateItems` on a `SchematicSymbolInstance`; to move a placed symbol to a changed library symbol, send the library's definition, then save and revert (kicaddy's library edits) |
 | Updating a footprint with `definition` cleared deletes its pads and graphics | R1 had no pads afterwards | Never clear `definition` on a `FootprintInstance`; send all children ([Move footprints](#move-footprints)) |
 | Pins cannot be fetched by id or by type | `GetItemsById` skipped pin ids; `KOT_SCH_PIN` filter rejected | Read pins from the symbol's `definition.items` |
 | Placement races the library load | `symbol 'Timer:NE555P' not found` right after start | `LoadAllLibraries`, then poll `GetLibraryStatuses` until the needed rows are `LLS_LOADED` |
@@ -392,7 +417,9 @@ coordinates, ignored `field_mask`, closing without saving, shutdown leftovers) a
 | Junctions that depend on a pin vanish when the symbol was only placed | A junction where a pin meets a wire's middle, created after `PlaceSymbolFromLibrary` without an `UpdateItems` of that symbol, is deleted by the commit's cleanup (all 5 in a probe; 2 of 7 in the old NE555 build); after one `UpdateItems` of every symbol all survive | Send every placed symbol through `UpdateItems` before creating junctions |
 | A symbol placed inside an open commit cannot be updated in that commit | `UpdateItems` of it fails `ISC_NONEXISTENT`; `GetItems` does not list it until `EndCommit` (M6 probe) | Commit the placements first, then send `UpdateItems` and `CreateItems` in a second commit; to undo the first, `DeleteItems` the placed symbols (kicaddy's edit batches) |
 | A reverted document's items differ from the API-built ones | After `RevertDocument`, sheet-field text has `multiline: true` and a KIID inside a symbol definition changed, though the content matches (M6 probe) | Do not compare `GetItems` output across a revert |
-| Plots after the first one show the files as first plotted | Build and plot, commit and save an edit batch (value `4.7k` → `5.1k`, a new symbol), plot again: the SVG still has `4.7k` and no new symbol; after `CloseAllDocuments` and `OpenDocument` it has both. A first plot after an edit is right | Close and reopen the document before plotting a document that changed since its last open (kicaddy's `kicaddy_render` after an edit batch) |
+| Plots after the first one show the files as first plotted | Build and plot, commit and save an edit batch (value `4.7k` → `5.1k`, a new symbol), plot again: the SVG still has `4.7k` and no new symbol; after `CloseAllDocuments` and `OpenDocument` it has both; after `RevertDocument` it still has `4.7k` (`10.99.0-7200`). A first plot after an edit is right | Close and reopen the document before plotting a document that changed since its last open (kicaddy's `kicaddy_render` after an edit batch) |
+| A project copy through the API lacks its child sheets | `SaveCopyOfDocument` and `SaveDocumentAs` on `headphone_amp_hier` wrote the root sheet and `.kicad_pro`; a child sheet's specifier wrote the root's content under the child's name (`10.99.0-7200`) | Copy the project's files instead (`kicaddy copy`, `kicaddy_open` with `copy_to`) |
+| A library row whose file was missing at open does not load once the file exists | `LLS_ERROR` (`Library '…/daisy.kicad_sym' not found.`), and `GetItemsFromLibrary` found nothing after the file was written, until `ReloadLibrary` (`10.99.0-7200`) | Reload rows in `LLS_ERROR` before giving up (kicaddy's library wait) |
 | MOSFET gates in `Device:Q_NMOS` / `Q_PMOS` are input pins | ERC `Input pin not driven` on word lines driven only by gates | Drive such nets from an output or passive pin, e.g. a connector |
 | The stock `Device:Q_NMOS` / `Q_PMOS` have three pins, D, G, S | No bulk pin in the library | Bulk is implicit; note the assumption |
 

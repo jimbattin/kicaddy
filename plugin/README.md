@@ -9,7 +9,10 @@ declares, runs ERC and a layout lint (overlapping symbols and text, text over a 
 pins), and, when all three pass, plots PNG/SVG plus a cropped PNG per sheet the agent can read, and one
 multi-page PDF (a failing build removes the plots of an earlier one). Parts missing from the stock libraries get
 a symbol generated from a pin table (JSON) into a project library. Through the omp extension, existing projects
-(built or not) can be edited in batches whose netlist change is checked against the change the agent declares.
+(built or not) can be edited in batches whose netlist change is checked against the change the agent declares,
+project library symbols changed with their placed parts following (stock symbols are copied into a project library
+first), a project opened as a copy, and the board updated from the schematic (footprints and pad nets, KiCad
+10.99.0-7200 or later).
 
 The plugin ships:
 
@@ -133,11 +136,13 @@ Locations:
 | `kicaddy config kicad [CHOICE]` | show the KiCad choice and its source, or validate and save one |
 | `kicaddy run SCRIPT [ARGS…]` | run a Python script (a design `build.py`) on the runtime's venv, with the engine importable |
 | `kicaddy pins LIB:SYM… [--dir PROJECT]` | print pin offsets, each unit's body box, and the Reference and Value field positions (grid units, Y down, rotation 0) of library symbols; `--dir` adds the project's `sym-lib-table`. An id that does not exist gets a `not found:` line with the closest names, and the exit status is 1 |
-| `kicaddy symbol TABLE.json… --dir PROJECT` | write pin-table JSON files into a project symbol library, register it in `sym-lib-table`, and print the pin offsets |
+| `kicaddy symbol [TABLE.json…] [--copy LIB:NAME LIBRARY:NAME]… --dir PROJECT` | write pin-table JSON files, or copies of library symbols (a stock one, say, to edit it; a derived symbol comes with the symbols it is derived from, under their own names), into a project symbol library, register it in `sym-lib-table`, and print the pin offsets |
+| `kicaddy copy PROJECT DEST` | copy a project's directory (without version-control data, backups and lock files) into a new or empty directory; library table rows pointing outside the project are made absolute in the copy |
 | `kicaddy env` | print shell exports: `KICADDY_PYTHON`, `KICADDY_KICAD_PATH`, `KICAD_API_BINDINGS`, `KICAD_CONFIG_HOME` |
 | `kicaddy view FILE` | open a schematic in eeschema on the isolated KiCad config (your own settings stay untouched; the first launch shows KiCad's startup wizard once) |
 | `kicaddy sweep` | stop `api-server`s whose kicaddy process was killed, and remove their socket directories |
 | `kicaddy bom PROJECT [-o FILE]` | write a grouped BOM CSV (Reference, Value, Footprint, Qty, MPN, Manufacturer, Datasheet, DNP; one row per Value, Footprint, MPN, and DNP state) of a saved project (directory, `.kicad_pro`, or root `.kicad_sch`) with `kicad-cli sch export bom`; default `<root stem>_bom.csv` next to the root sheet |
+| `kicaddy board PROJECT [--dry-run] [--delete-extra] [--upgrade]` | update a saved project's board (`<name>.kicad_pcb`) from its schematic with KiCad's `UpdateBoardFromSchematic` (KiCad 10.99.0-7200 or later): footprints added for new symbols, values, fields and footprints changed, pad nets set; `--delete-extra` also removes footprints no symbol places. Prints the footprints added, removed and changed and KiCad's errors; saves nothing with `--dry-run` or on an error (a part without a footprint, a footprint KiCad cannot find; exit status 1). A board saved by another KiCad release needs `--upgrade`. Fails as busy while a session holds the project: use `kicaddy_board` there |
 
 `kicaddy` here means `python3 <clone>/plugin/bin/kicaddy`.
 
@@ -163,16 +168,19 @@ pi exposes them as tools.
 | Tool | What it does |
 |---|---|
 | `kicaddy_build` | run a design `build.py` (`script`, optional `out` directory) on the warm server: same output and files as `kicaddy run` |
-| `kicaddy_open` | open an existing project (directory, `.kicad_pro`, root `.kicad_sch`) for query, render, and edit; a project saved by another KiCad release opens for query and render only, until `upgrade: true` is passed |
+| `kicaddy_open` | open an existing project (directory, `.kicad_pro`, root `.kicad_sch`) for query, render, and edit; a project saved by another KiCad release opens for query and render only, until `upgrade: true` is passed. `copy_to` (a new or empty directory) copies the project there, as `kicaddy copy`, and opens the copy, editable; the original is not opened |
 | `kicaddy_query` | placed symbols (with `refs`: those symbols with their pin points, body box and fields), nets, ERC, or LINT of the open project, each limited to one sheet with `sheet`; `items`: the power symbols, wires, junctions, no-connects, labels, notes, text boxes, frames and tables of a sheet, or of one `net` on it; library pin offsets, body boxes and field positions (`lib_ids`), with or without an open project; `dir` (or, with nothing open, the session directory) supplies the project's `sym-lib-table` for `lib_ids` |
 | `kicaddy_render` | cropped PNGs of every sheet (or one), up to 4 returned as images, above that the number per sheet instead; with `around` (references) or `box` (`[x0, y0, x1, y1]` in grid units), one image of that region; an `around` region grows to keep whole the parts, labels, notes, text boxes, tables and sheet boxes at its edge |
-| `kicaddy_edit` | builder calls on the open project (built or opened) as one batch, plus moving, removing, and changing items already in it (`s.move`, `s.remove`, `s.remove_wire`, `s.remove_label`, `s.remove_no_connect`, `s.note_text`, `s.remove_note`, `s.field(..., text=, angle=, justify=)`, `s.flags`, `project.rename_net`); reports the netlist change and the ERC and LINT issues it added. `expect` declares the netlist change (required for opened projects); a batch whose change differs is dropped and the saved files reopened, and so is a batch that adds an ERC violation or a LINT line when `strict: true` is passed. Any exception, or `exit()`, drops the batch and leaves the document unchanged; a committed batch is saved (for a built project not into `build.py`; a rebuild discards it) |
+| `kicaddy_edit` | builder calls on the open project (built or opened) as one batch, plus moving, removing, and changing items already in it (`s.move`, `s.remove`, `s.remove_wire`, `s.remove_label`, `s.remove_no_connect`, `s.note_text`, `s.remove_note`, `s.field(..., text=, angle=, justify=)`, `s.flags`, `project.rename_net`) and symbols of project libraries (`project.library_symbol`, below); reports the netlist change and the ERC and LINT issues it added. `expect` declares the netlist change (required for opened projects); a batch whose change differs is dropped and every sheet read again from its saved file (KiCad's `RevertDocument`), and so is a batch that adds an ERC violation or a LINT line when `strict: true` is passed. Any exception, or `exit()`, drops the batch and leaves the document unchanged; a committed batch is saved (for a built project not into `build.py`; a rebuild discards it) |
+| `kicaddy_board` | update the open project's board from its schematic, as `kicaddy board` (`dry_run`, `delete_extra`); the board is read from its file and closed again, so changes made to it in KiCad are kept. A board saved by another KiCad release is refused unless `dry_run`, or the project was opened with `upgrade: true` |
+
+In a `kicaddy_edit` batch, `project.library_symbol("mylib:Name")` changes a symbol of a writable (project) library: `print()` lists its pins and fields; `pin(number, name=, type=, at=, side=, length=, visible=)`, `add_pin` (single-unit symbols), `remove_pin`, and `field(name, text)` save each change to the library file. When the batch commits, the placed symbols of it on every sheet move to the new version; `expect` declares pins they gain or lose with `add_pins` and `remove_pins`. A dropped batch writes the library files back. Stock libraries are read-only: copy a symbol into a project library with `kicaddy symbol --copy` first. A library row that could not load when the project opened (its file missing or broken) is reloaded when a batch needs it.
 
 For a project opened with `kicaddy_open`, nothing is written into the project by open, query, or render: the images go to kicaddy's cache (`~/.cache/kicaddy/renders/`). While it is open KiCad holds `~<name>.kicad_pro.lck` in the project directory and removes it on close; `.kicad_prl` appears only with a committed `kicaddy_edit` batch.
 
 While a project is open, the agent's `edit`/`write` calls on its `.kicad_sch`/`.kicad_pro` files are blocked.
 
-KiCad saves only its own file format. A project last saved by another release (stable 10.0, say) opens for `kicaddy_query` and `kicaddy_render`, which change nothing; `kicaddy_open` prints a `file format:` line and `kicaddy_edit` is refused. With `upgrade: true` the first committed batch rewrites every sheet in the nightly's format, which the earlier release can no longer open: work on a copy or a branch if the project must stay usable there.
+KiCad saves only its own file format. A project last saved by another release (stable 10.0, say) opens for `kicaddy_query` and `kicaddy_render`, which change nothing; `kicaddy_open` prints a `file format:` line and `kicaddy_edit` is refused. With `upgrade: true` the first committed batch rewrites every sheet in the nightly's format, which the earlier release can no longer open; `copy_to` opens a copy instead, so the original stays usable there.
 
 | Command | What it does |
 |---|---|

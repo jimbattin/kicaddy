@@ -259,11 +259,11 @@ export default function kicaddy(pi: HostAPI): void {
 			}),
 	});
 
-	pi.registerTool<{ path: string; upgrade?: boolean }>({
+	pi.registerTool<{ path: string; upgrade?: boolean; copy_to?: string }>({
 		name: "kicaddy_open",
 		label: "kicaddy open",
 		description:
-			"Open an existing KiCad project (directory, .kicad_pro, or root .kicad_sch) for kicaddy_query, kicaddy_render, and kicaddy_edit.\nA project saved by another KiCad release opens for query and render only, because a save rewrites it in this KiCad's file format; `upgrade: true` allows kicaddy_edit.",
+			"Open an existing KiCad project (directory, .kicad_pro, or root .kicad_sch) for kicaddy_query, kicaddy_render, and kicaddy_edit.\nA project saved by another KiCad release opens for query and render only, because a save rewrites it in this KiCad's file format; `upgrade: true` allows kicaddy_edit. `copy_to` opens a copy of the project instead, editable, the original untouched.",
 		parameters: Type.Object({
 			path: Type.String({ description: "project directory, .kicad_pro, or root .kicad_sch" }),
 			upgrade: Type.Optional(
@@ -272,12 +272,19 @@ export default function kicaddy(pi: HostAPI): void {
 						"allow kicaddy_edit on a project saved by another KiCad release: the first committed batch rewrites every sheet in the running KiCad's file format, which that release cannot open. Only when the user has agreed",
 				}),
 			),
+			copy_to: Type.Optional(
+				Type.String({
+					description:
+						"new or empty directory: copy the project's directory there (no version-control data, backups or locks) and open the copy, editable whatever release saved it",
+				}),
+			),
 		}),
 		approval: "read",
 		execute: (_id, params, signal, _onUpdate, ctx) =>
 			call(ctx, signal, "open", {
 				path: resolve(ctx.cwd, params.path),
 				...(params.upgrade === true ? { upgrade: true } : {}),
+				...(params.copy_to ? { copy_to: resolve(ctx.cwd, params.copy_to) } : {}),
 			}),
 	});
 
@@ -368,7 +375,7 @@ export default function kicaddy(pi: HostAPI): void {
 		name: "kicaddy_edit",
 		label: "kicaddy edit",
 		description:
-			"Run Python builder calls as one batch on the open project; the netlist change is checked against `expect`, and a failed batch leaves the document unchanged.\nThe project comes from kicaddy_build or kicaddy_open. In `code`, `s` is the sheet, `sheets` maps file stems to sheets, and `project` is the project. Besides the build.py methods, items already in the document can be moved, removed, and changed (s.move, s.remove, s.remove_wire, s.remove_label, s.remove_no_connect, s.field(..., text=), s.flags, project.rename_net, s.note_text, s.remove_note): edit.md of the kicaddy skill lists them. `expect` is required for a project from kicaddy_open ({} for no netlist change). Reports the netlist change and the ERC and LINT issues the batch added; a committed batch is saved.",
+			"Run Python builder calls as one batch on the open project; the netlist change is checked against `expect`, and a failed batch leaves the document unchanged.\nThe project comes from kicaddy_build or kicaddy_open. In `code`, `s` is the sheet, `sheets` maps file stems to sheets, and `project` is the project. Besides the build.py methods, items already in the document can be moved, removed, and changed (s.move, s.remove, s.remove_wire, s.remove_label, s.remove_no_connect, s.field(..., text=), s.flags, project.rename_net, s.note_text, s.remove_note), and symbols of project libraries edited (project.library_symbol: pins and fields; placed parts follow): edit.md of the kicaddy skill lists them. `expect` is required for a project from kicaddy_open ({} for no netlist change). Reports the netlist change and the ERC and LINT issues the batch added; a committed batch is saved.",
 		parameters: Type.Object({
 			code: Type.String({ description: "Python, e.g. s.symbol(\"R5\", \"Device:R\", (60, 30), value=\"1k\")" }),
 			sheet: Type.Optional(Type.String({ description: "sheet file stem; default the root sheet" })),
@@ -383,6 +390,8 @@ export default function kicaddy(pi: HostAPI): void {
 						),
 						disconnect: Type.Optional(refs("\"REF.PIN\" pins that leave their net")),
 						rename: Type.Optional(pins("{old full net name: new full net name}, as kicaddy_query nets prints them")),
+						add_pins: Type.Optional(refs("\"REF.PIN\" pins a library symbol edit adds to a placed part")),
+						remove_pins: Type.Optional(refs("\"REF.PIN\" pins a library symbol edit removes from a placed part")),
 					},
 					{ additionalProperties: false, description: "the netlist change the batch makes; {} for none" },
 				),
@@ -399,6 +408,25 @@ export default function kicaddy(pi: HostAPI): void {
 				...(params.sheet ? { sheet: params.sheet } : {}),
 				...(params.expect !== undefined ? { expect: params.expect } : {}),
 				...(params.strict === true ? { strict: true } : {}),
+			}),
+	});
+
+	pi.registerTool<{ dry_run?: boolean; delete_extra?: boolean }>({
+		name: "kicaddy_board",
+		label: "kicaddy board",
+		description:
+			"Update the open project's board (<name>.kicad_pcb) from its schematic, as KiCad's Update PCB from Schematic: footprints added for new symbols, footprints and values changed, pad nets set.\nReports the footprints added, removed and changed; nothing is saved on a dry run or when KiCad reports an error (a part without a footprint, a footprint it cannot find). New footprints are not placed. Needs a KiCad 10.99.0-7200 or later nightly.",
+		parameters: Type.Object({
+			dry_run: Type.Optional(Type.Boolean({ description: "report what the update would change; the board file is not written" })),
+			delete_extra: Type.Optional(
+				Type.Boolean({ description: "also remove the footprints no symbol places (parts drawn only on the board, removed or excluded symbols)" }),
+			),
+		}),
+		approval: "write",
+		execute: (_id, params, signal, _onUpdate, ctx) =>
+			call(ctx, signal, "board", {
+				...(params.dry_run === true ? { dry_run: true } : {}),
+				...(params.delete_extra === true ? { delete_extra: true } : {}),
 			}),
 	});
 

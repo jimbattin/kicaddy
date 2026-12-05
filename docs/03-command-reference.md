@@ -21,8 +21,8 @@ editors not probed): 24, 73, and 135 registered commands, against 24, 72, and 13
   count, icon only, first and icon) and `stack_icon_on_name`; ERC error type `ERCET_LIB_PART_NOT_RELEASED`;
   `ReferenceImage.opacity` becomes `optional`.
 
-kicaddy uses none of the changed messages: its corpus (`tools/corpus.py`, 10/10) and `tools/daemon_check.py`
-(72/72) pass on this build with kicaddy 0.5.10 and 0.6.0.
+kicaddy 0.7.0 uses `UpdateBoardFromSchematic` (`kicaddy_board`); none of the other changes touch it. Its corpus
+(`tools/corpus.py`, 10/10) and `tools/daemon_check.py` pass on this build with kicaddy 0.5.10, 0.6.0 and 0.7.0.
 
 ## Reading the tables
 
@@ -85,9 +85,9 @@ Package `kiapi.common.commands` · `api/proto/common/commands/editor_commands.pr
 | `GetTitleBlockInfo` | `TitleBlockInfo` | sch, pcb, sym, fp | yes | ✔ |  |
 | `SetTitleBlockInfo` | `Empty` | sch, pcb, sym, fp | yes | ✔ |  |
 | `GetOpenDocuments` | `GetOpenDocumentsResponse` | sch, pcb, sym, fp | yes | ✔ | `AS_UNHANDLED` when no document of that type is open, and always for `DOCTYPE_PROJECT`. |
-| `SaveCopyOfDocument` | `Empty` | sch, pcb, sym, fp | yes |  | Parent directory must already exist. |
-| `RevertDocument` | `Empty` | sch, pcb, sym, fp | yes; **no** for fp | ✔ | Reload from disk. The reloaded schematic items are not byte-identical to the API-built ones ([02](02-ipc-protocol.md#commits)). |
-| `SaveDocumentAs` | `Empty` | sch, pcb | yes |  | Headless only. Save and switch to the new path/project. |
+| `SaveCopyOfDocument` | `Empty` | sch, pcb, sym, fp | yes | ✔ | Parent directory must already exist. On `10.99.0-7200`: for a schematic, only the root sheet is written (with `include_project`, the `.kicad_pro` too), whichever sheet the specifier names: a hierarchy's copy lacks its child sheets. For a library symbol, a one-symbol `.kicad_sym` (a derived symbol keeps its `extends`, without the parent): `kicaddy symbol --copy` uses it. |
+| `RevertDocument` | `Empty` | sch, pcb, sym, fp | yes; **no** for fp | ✔ | Reload from disk, child sheets included (`10.99.0-7200`). The reloaded schematic items are not byte-identical to the API-built ones ([02](02-ipc-protocol.md#commits)), and plots still show the files as first plotted. kicaddy's dropped edit batches use it. |
+| `SaveDocumentAs` | `Empty` | sch, pcb | yes | ✔ | Headless only. Save and switch to the new path/project. On `10.99.0-7200` it writes the root sheet and `.kicad_pro` only, and a later `SaveDocument` writes no child sheet there: not a project copy (`kicaddy copy` copies files). |
 | `SaveDocumentToString` | `SavedDocumentResponse` | sch, pcb, fp | yes | ✔ | Full s-expression text of the document. |
 | `SaveSelectionToString` | `SavedSelectionResponse` | sch, pcb, fp | **no** |  |  |
 | `GetItems` | `GetItemsResponse` | sch, pcb, sym, fp | yes | ✔ | Optional `types` filter. Schematic: one sheet via `sheet_path`, otherwise all sheets. |
@@ -99,7 +99,7 @@ Package `kiapi.common.commands` · `api/proto/common/commands/editor_commands.pr
 | `FocusOnItems` | `Empty` | sch, pcb, fp | **no** |  |  |
 | `GetPageSettings` | `PageSettings` | sch, pcb | yes | ✔ |  |
 | `SetPageSettings` | `PageSettings` | sch, pcb | yes | ✔ | Page size and orientation, e.g. `PS_A5` + `PO_LANDSCAPE`. |
-| `OpenLibraryItem` | `Empty` | sym, fp | sym only |  | Switch the open library editor to another item. |
+| `OpenLibraryItem` | `Empty` | sym, fp | sym only |  | Switch the open library editor to another item. `OpenDocument` with `DOCTYPE_SYMBOL` and `Library:Name` does the same: one symbol document is open at a time, a second replaces the first. Its pins, fields and shapes take `UpdateItems`, `CreateItems`, `DeleteItems` (pins of a derived symbol are not listed); `SaveDocument` writes the library file, or fails `failed to save symbol (is the library read-only?)` for a stock library (`10.99.0-7200`, ✔; kicaddy's `project.library_symbol`). |
 | `RunAction` | `RunActionResponse` | pcb, fp | **no** | ✘ | Raw TOOL_ACTION by name; explicitly not a stable API. Board/footprint editors only. |
 | `GetBoundingBox` | `GetBoundingBoxResponse` | pcb, fp | yes |  |  |
 | `ParseAndCreateItemsFromString` | `CreateItemsResponse` | pcb, fp | yes |  | Paste-style s-expression import. No schematic handler. |
@@ -112,7 +112,7 @@ Package `kiapi.common.commands` · `api/proto/common/commands/library_commands.p
 |---|---|---|---|---|---|
 | `GetLibraryItems` | `LibraryItemsResponse` | — | yes | ✔ | LIB_IDs in the named libraries. Answered `AS_UNHANDLED` until a document was open. |
 | `GetLibraryStatuses` | `LibraryStatusResponse` | — | yes | ✔ | Per-library load state and table row. `scope` is required. |
-| `ReloadLibrary` | `LibraryCommandStatus` | — | yes | ✔ | Asynchronous. Reloads existing rows only: a project row added after the document opened returns `LCS_NOT_FOUND`. Rewritten files of loaded rows are picked up without it. |
+| `ReloadLibrary` | `LibraryCommandStatus` | — | yes | ✔ | Asynchronous. Reloads existing rows only: a project row added after the document opened returns `LCS_NOT_FOUND`. Rewritten files of loaded rows are picked up without it. A row whose file was missing when the document opened stays `LLS_ERROR` after the file is written, until this reload (`10.99.0-7200`). |
 | `GetItemsFromLibrary` | `GetItemsResponse` | — | yes | ✔ | Full `SchematicSymbol`/`Footprint` definitions by LIB_ID, not in request order. Answered `AS_UNHANDLED` until a document was open. |
 | `LoadAllLibraries` | `LibraryCommandStatus` | — | yes | ✔ | Headless only. Asynchronous preload; poll `GetLibraryStatuses`. |
 
@@ -269,7 +269,7 @@ Package `kiapi.common.commands` · `api/proto/common/commands/annotation_command
 
 | Request | Response | Needs | Headless | Live | Notes |
 |---|---|---|---|---|---|
-| `UpdateBoardFromSchematic` | `ForwardAnnotationResponse` | sch, pcb | yes | ✔ | "Update PCB from schematic" without a netlist file. `ForwardAnnotationSettings`: `match_mode` (`AMM_UUID`, `AMM_REFERENCE`), `dry_run`, `delete_extra_footprints`, `update_footprints`, `transfer_groups`, `override_locks`, `update_fields`, `remove_extra_fields`. NE555 blinker on a new board: `new_footprint_count` 1 (U1, its one symbol with a footprint), `error_count` 8 (`No footprint defined for symbol …` lines in `report`); the saved board held U1. |
+| `UpdateBoardFromSchematic` | `ForwardAnnotationResponse` | sch, pcb | yes | ✔ | "Update PCB from schematic" without a netlist file. `ForwardAnnotationSettings`: `match_mode` (`AMM_UUID`, `AMM_REFERENCE`), `dry_run`, `delete_extra_footprints`, `update_footprints`, `transfer_groups`, `override_locks`, `update_fields`, `remove_extra_fields`. NE555 blinker on a new board: `new_footprint_count` 1 (U1, its one symbol with a footprint), `error_count` 8 (`No footprint defined for symbol …` lines in `report`); the saved board held U1. Behaviour in use (`kicaddy_board`): [04](04-workflows.md#create-and-populate-from-the-schematic). |
 | `UpdateSchematicFromBoard` | `BackAnnotationResponse` | sch | yes | ✔ | Back-annotation. `BackAnnotationSettings`: `dry_run`, update footprints, values, net names, attributes, other fields; unit and pin swaps; `reference_mode` (`BARM_UPDATE_REFERENCES`, `BARM_RELINK_FOOTPRINTS`). Dry run on the NE555 pair above: `change_count` 0. |
 
 ## Declared in the protos, no handler

@@ -8,6 +8,16 @@ Part of the `kicaddy` skill (`skill://kicaddy`, SKILL.md).
   `exclude_from_bom` have no row, `dnp` parts have `DNP` in the last column; columns Reference, Value,
   Footprint, Qty, MPN, Manufacturer, Datasheet, DNP. It is not part of the build: run it again after any
   change.
+- **Board.** When the user asks for the board (or for footprints on it), set `footprint=` on every part in
+  `build.py` (`Library:Name`, e.g. `Resistor_SMD:R_0805_2012Metric`; `exclude_from_board=True` for a part with
+  none), build clean, then call `kicaddy_board` (without the tools: `kicaddy board <project>`, which fails as busy
+  while a session holds the project). It updates `<name>.kicad_pcb` from the schematic as KiCad's Update PCB from
+  Schematic: footprints added for new symbols, values and footprints changed, pad nets set; it prints the
+  footprints added, removed and changed. A part without a footprint, or a footprint KiCad cannot find, is an
+  error, and then nothing is saved: fix the footprint and call it again. `dry_run: true` reports without
+  writing; `delete_extra: true` also removes footprints no symbol places (it would remove parts the user drew
+  only on the board, so ask first). New footprints are not placed; layout is the user's work in KiCad. Needs a
+  KiCad 10.99.0-7200 or later nightly; on an older build it says so.
 - **Review, simulation, sourcing.** kicaddy does not review a design. When the user asks for a design review,
   a SPICE check, or sourcing, and the `kicad`, `spice`, or `bom` skills (kicad-happy) are available, read that
   skill and run its scripts from the project directory, which already has `analysis/` and `datasheets/` (for a

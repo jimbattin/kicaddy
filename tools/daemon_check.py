@@ -6,9 +6,11 @@ split hint of a series insert) and `strict`, `exit()` in a batch, part flags and
 field geometry, queries by sheet, lint and items, field angle and alignment, `s.power(symbol=)`, notes and text
 boxes changed and removed, frames and tables in `items`, the crossing hint, LINT text boxes, `around` regions
 keeping text boxes whole, tables in LINT, a field over its own pin name, power references per sheet, the
-file-format gate of `open`, and no lock file left after shutdown. Everything is written to a temporary directory
-(region images to kicaddy's render cache, removed at the end); one `ok`/`FAIL` line per check, exit status 1 on
-any `FAIL`.
+file-format gate of `open`, board sync (`board`: dry run, a missing footprint, `delete_extra`, the file-format
+gate), project copies (`copy_to`, `kicaddy copy`), library symbol edits in batches and `kicaddy symbol --copy`,
+a library reloaded after its file appeared, and no lock file left after shutdown. Everything is written to a
+temporary directory (region images to kicaddy's render cache, removed at the end); one `ok`/`FAIL` line per
+check, exit status 1 on any `FAIL`.
 
     python3 tools/daemon_check.py
 
@@ -108,6 +110,27 @@ def build(s):
 
 if __name__ == "__main__":
     sys.exit(run(build, "many", page="A4", title="many"))
+'''
+
+# Three parts with footprints for the board sync; R1 and R2 on a net, J1's pins each on one of theirs.
+BOARD = '''import sys
+
+from kicaddy.schematic import run
+
+
+def build(s):
+    s.symbol("R1", "Device:R", (40, 30), value="1k", footprint="Resistor_SMD:R_0805_2012Metric")
+    s.symbol("R2", "Device:R", (40, 50), value="2k", footprint="Resistor_SMD:R_0805_2012Metric")
+    s.symbol("J1", "Connector_Generic:Conn_01x02", (60, 40), value="IN",
+             footprint="Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical")
+    s.wire("R1.2", "R2.1")
+    s.wire("J1.1", (50, 40), (50, 24), (40, 24), "R1.1")
+    s.wire("J1.2", (52, 42), (52, 56), (40, 56), "R2.2")
+    return [{"R1.2", "R2.1"}, {"J1.1", "R1.1"}, {"J1.2", "R2.2"}]
+
+
+if __name__ == "__main__":
+    sys.exit(run(build, "board", page="A4", title="board"))
 '''
 
 # The series insert of the skill's `expect` section on the NE555 example: INSERT without its field move (one new
@@ -355,7 +378,7 @@ def edits(d, tmp):
     r = d.request("edit", code=INSERT, expect=RIGHT, strict=True)
     check("strict: a new LINT line drops the batch", not r["ok"] and "batch dropped: 1 new LINT line" in r["output"]
           and re.search(r"text-text: (R10\.Reference / #PWR07\.Value|#PWR07\.Value / R10\.Reference) @", r["output"])
-          and r["output"].endswith("reopened the saved files (unchanged)") and sha(root) == before, r["output"])
+          and r["output"].endswith("read the saved files again (unchanged)") and sha(root) == before, r["output"])
     r = d.request("edit", code=MOVED, expect=RIGHT, strict=True)
     check("strict: a clean batch commits", r["ok"] and "expect: matched" in r["output"]
           and re.search(r"^LINT: \d+ issue\(s\), 0 new$", r["output"], re.M), r["output"])
@@ -444,6 +467,116 @@ def many(d, tmp):
     r = d.request("render", sheet="part1")
     check("render: one sheet of them is returned", r["ok"] and len(r["images"]) == 1
           and r["output"] == f'crop: {r["images"][0]}', r["output"])
+
+
+def board(d, tmp):
+    """kicaddy_board on a built project: dry run, sync, nothing to do, a changed value, a part without a
+    footprint, an excluded part and a removed one, delete_extra, a board saved by another release."""
+    directory = tmp / "board"
+    directory.mkdir()
+    (directory / "build.py").write_text(BOARD)
+    pcb = directory / "board.kicad_pcb"
+    r = d.request("build", script=str(directory / "build.py"), cwd=str(tmp))
+    check("board: the design builds", r["ok"] and r["output"].endswith("exit: 0"), r["output"][-600:])
+    empty = sha(pcb)
+    r = d.request("board", dry_run=True)
+    check("board: dry run lists the footprints, writes nothing", r["ok"] and "3 added" in r["output"]
+          and "  added: J1 R1 R2" in r["output"] and sha(pcb) == empty, r["output"])
+    r = d.request("board")
+    text = pcb.read_text()
+    check("board: footprints and pad nets saved", r["ok"] and r["output"].endswith(f"saved: {pcb.resolve()}")
+          and text.count('\n\t(footprint "') == 3 and "Net-(" in text, r["output"])
+    r = d.request("board")
+    check("board: a second sync changes nothing", r["ok"] and "3 on the board, 0 added, 0 removed, 0 changed"
+          in r["output"], r["output"])
+    d.request("edit", code='s.field("R1", "Value", text="1k5")', expect={"values": {"R1": "1k5"}})
+    r = d.request("board")
+    check("board: a changed value", r["ok"] and "  changed: R1 value 1k -> 1k5" in r["output"], r["output"])
+    d.request("edit", code='s.symbol("R3", "Device:R", (75, 40), value="10k")\ns.no_connect("R3.1")\n'
+              's.no_connect("R3.2")', expect={"add": {"R3": "10k"}})
+    before = sha(pcb)
+    r = d.request("board")
+    check("board: a part without a footprint is an error, nothing saved", not r["ok"]
+          and "No footprint defined for symbol R3." in r["output"] and "not saved: KiCad reported errors" in r["output"]
+          and sha(pcb) == before, r["output"])
+    # a part flagged when placed: flagging one whose pins are unconnected drops their nets from the netlist
+    e = d.request("edit", code='s.remove("R3")\ns.symbol("R4", "Device:R", (75, 40), value="10k", '
+                  'exclude_from_board=True)\ns.no_connect("R4.1")\ns.no_connect("R4.2")',
+                  expect={"remove": ["R3"], "add": {"R4": "10k"}})
+    f = d.request("edit", code='s.remove("R2")', expect={"remove": ["R2"]})
+    r = d.request("board")
+    check("board: excluded part skipped, removed part kept and named", e["ok"] and f["ok"] and r["ok"]
+          and "  not from the schematic, kept (delete_extra removes them): R2" in r["output"]
+          and pcb.read_text().count('\n\t(footprint "') == 3, f'{e["output"]}\n{f["output"]}\n{r["output"]}')
+    r = d.request("board", delete_extra=True)
+    check("board: delete_extra removes it", r["ok"] and "  removed: R2" in r["output"]
+          and pcb.read_text().count('\n\t(footprint "') == 2, r["output"])
+    pcb.write_text(re.sub(r'\(generator_version "[^"]*"\)', '(generator_version "10.0")', pcb.read_text(), count=1))
+    before = sha(pcb)
+    r = d.request("board")
+    dry = d.request("board", dry_run=True)
+    check("board: another release's board is refused, a dry run is not", not r["ok"]
+          and "saved by KiCad 10.0" in r["output"] and dry["ok"] and sha(pcb) == before,
+          f'{r["output"]}\n{dry["output"]}')
+    check("board: no board lock left", not list(directory.glob("~board.kicad_pcb*.lck")), list(directory.glob("~*")))
+
+
+def libraries(d, tmp):
+    """kicaddy_open with copy_to, library symbol edits in batches (listing, rename, a dropped batch writing the
+    library back, removed and added pins, a stock library refused), `kicaddy symbol --copy` with a derived
+    symbol, a library whose file was missing when the project opened, and the original left untouched."""
+    source = REPO / "schematics/daisy_seed3"
+    originals = {p.name: sha(p) for p in (source / "daisy_seed3.kicad_sch", source / "daisy.kicad_sym")}
+    copy = tmp / "daisy_copy"
+    lib = copy / "daisy.kicad_sym"
+    r = d.request("open", path=str(source), copy_to=str(copy))
+    check("copy_to: the copy is opened, editable", r["ok"] and r["output"].startswith("copied ")
+          and f"opened {copy.resolve()}/daisy_seed3.kicad_sch" in r["output"]
+          and r["output"].endswith("edit with kicaddy_edit; pass expect"), r["output"])
+    code, out = kicaddy("copy", source, copy)
+    check("copy: a directory that is not empty is refused", code == 1 and "not an empty directory" in out, out)
+    r = d.request("edit", code='print(project.library_symbol("daisy:Daisy_Seed3"))', expect={})
+    check("library: the symbol's pins and fields", r["ok"]
+          and "  pin   1 D0           (11, -18) right bidirectional length 2" in r["output"]
+          and "  field Reference 'U'" in r["output"], r["output"])
+    r = d.request("edit", code='project.library_symbol("daisy:Daisy_Seed3").pin("1", name="GPIO0", type="input")',
+                  expect={})
+    check("library: a renamed pin, the placed part moved to it", r["ok"] and "netlist: unchanged" in r["output"]
+          and "library: daisy:Daisy_Seed3 saved; placed symbols moved to it: U1" in r["output"]
+          and '(name "GPIO0"' in lib.read_text(), r["output"])
+    before = sha(lib)
+    r = d.request("edit", code='project.library_symbol("daisy:Daisy_Seed3").remove_pin("2")', expect={})
+    check("library: a dropped batch writes the library back", not r["ok"] and "expect mismatch:" in r["output"]
+          and "library symbols put back: daisy:Daisy_Seed3" in r["output"] and sha(lib) == before, r["output"])
+    r = d.request("edit", code='project.library_symbol("daisy:Daisy_Seed3").remove_pin("2")',
+                  expect={"remove_pins": ["U1.2"]})
+    check("library: remove_pins", r["ok"] and "net gone unconnected-(U1-D1-Pad2)" in r["output"], r["output"])
+    r = d.request("edit", code='project.library_symbol("daisy:Daisy_Seed3").add_pin("41", "VREF", "passive", '
+                  '(-11, 26), "left")', expect={"add_pins": ["U1.41"]})
+    check("library: add_pins", r["ok"] and "net new unconnected-(U1-VREF-Pad41): U1.41" in r["output"], r["output"])
+    r = d.request("edit", code='project.library_symbol("Device:R")', expect={})
+    check("library: a stock library is read-only", not r["ok"] and "library 'Device' is read-only" in r["output"]
+          and r["output"].endswith("batch dropped: document unchanged"), r["output"])
+
+    code, out = kicaddy("symbol", "--copy", "Timer:NE555P", "mylib:NE555X", "--dir", copy)
+    check("symbol --copy: a derived symbol with its parent", code == 0
+          and "mylib.kicad_sym (2 symbol(s): NE555D, NE555X)" in out and "mylib:NE555X  units=1" in out, out)
+    d.request("open", path=str(copy))
+    r = d.request("edit", code='project.library_symbol("mylib:NE555X")', expect={})
+    check("library: a derived symbol names its parent", not r["ok"]
+          and "mylib:NE555X is derived from mylib:NE555D" in r["output"], r["output"])
+
+    d.request("open", path=str(tmp / "board"))  # releases the copy
+    data = lib.read_bytes()
+    lib.unlink()
+    d.request("open", path=str(copy))  # its daisy row cannot load
+    lib.write_bytes(data)
+    r = d.request("edit", code='s.symbol("U2", "daisy:Daisy_Seed3", (180, 75))',
+                  expect={"add": {"U2": "Daisy_Seed3"}})
+    check("library: a file written after the project opened is reloaded", r["ok"]
+          and "+ U2 Daisy_Seed3" in r["output"], r["output"])
+    check("copy_to: the original is untouched",
+          {p.name: sha(p) for p in (source / "daisy_seed3.kicad_sch", source / "daisy.kicad_sym")} == originals)
 
 
 def stable(d, tmp):
@@ -537,7 +670,8 @@ def main():
     started = time.time()
     d = Daemon(tmp)
     try:
-        for part in (pins, library_hint, built, queries, edits, crossing, power_refs, many, stable, annotations):
+        for part in (pins, library_hint, built, queries, edits, crossing, power_refs, many, board, libraries, stable,
+                     annotations):
             part(d, tmp)
     except Failure as e:
         check("the daemon stayed up", False, e)

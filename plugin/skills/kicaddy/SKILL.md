@@ -15,7 +15,8 @@ it, in the same turn as the example or the pin lookup:
 - `skill://kicaddy/custom-symbols.md`: a part `kicaddy pins` does not find: a pin table and `kicaddy symbol`.
 - `skill://kicaddy/hierarchy.md`: a design of more than one sheet: `s.sheet`, `s.hier_label`.
 - `skill://kicaddy/circuit-check.md`: the task asks how the circuit behaves: simulation after a clean build.
-- `skill://kicaddy/bom-handoff.md`: a BOM, a design review, or sourcing after a clean build.
+- `skill://kicaddy/bom-handoff.md`: a BOM, the board (footprints from the schematic), a design review, or
+  sourcing after a clean build.
 
 ## Setup
 
@@ -193,7 +194,8 @@ pin's connection point (pin number, not name).
 - Outputs, in the output directory:
   - `<name>.kicad_pro`, `<name>.kicad_sch` (root sheet), and one `<sheet>.kicad_sch` per child sheet,
     rewritten on every build.
-  - `<name>.kicad_pcb`: an empty board, created on the first build and never overwritten.
+  - `<name>.kicad_pcb`: an empty board, created on the first build and never overwritten by a build;
+    `kicaddy_board` fills it (`skill://kicaddy/bom-handoff.md`).
   - `sym-lib-table`, `fp-lib-table`: project-local library tables, created empty only if absent;
     `sym-lib-table` keeps the rows `kicaddy symbol` added.
   - `<library>.kicad_sym`: written only by `kicaddy symbol`, kept by `kicaddy run`.

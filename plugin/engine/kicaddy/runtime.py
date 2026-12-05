@@ -11,6 +11,7 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -204,12 +205,27 @@ def server(launcher, config_home, project_dir=None, paths=()):
             lock.close()
 
 
-def symbol_libraries(api):
-    """{nickname: LibraryLoadStatus} of every symbol library row. Global rows exist from server start,
-    project rows once the document is open."""
+def symbol_library_rows(api):
+    """{nickname: LibraryStatusEntry} of every symbol library row (its `entry` holds uri, scope, writable).
+    Global rows exist from server start, project rows once the document is open."""
     lt = _proto.library_types
     rows = api(_proto.library.GetLibraryStatuses(types=[lt.LT_SYMBOL], scope=lt.LTS_BOTH)).libraries
-    return {row.entry.nickname: row.status for row in rows}
+    return {row.entry.nickname: row for row in rows}
+
+
+def symbol_libraries(api):
+    """{nickname: LibraryLoadStatus} of every symbol library row."""
+    return {nickname: row.status for nickname, row in symbol_library_rows(api).items()}
+
+
+def reload_symbol_libraries(api, nicknames):
+    """ReloadLibrary for symbol library rows already in a table: a file that failed to load (missing or broken
+    when the document opened) and was written since, or one rewritten within the second of its last read."""
+    lt = _proto.library_types
+    rows = symbol_library_rows(api)
+    for scope in {rows[n].entry.scope for n in nicknames if n in rows}:
+        names = sorted(n for n in nicknames if n in rows and rows[n].entry.scope == scope)
+        api(_proto.library.ReloadLibrary(type=lt.LT_SYMBOL, scope=scope, nickname=names))
 
 
 def close_names(name, names, n=5):
@@ -227,11 +243,13 @@ def unknown_library(nickname, known):
 
 def wait_for_symbol_libraries(api, nicknames, timeout=60):
     """PlaceSymbolFromLibrary does not wait for the background library load. Rows report
-    LLS_INVALID until their load starts, so only LLS_ERROR counts as a failure. A nickname without a row
-    fails at once: no load will add it."""
+    LLS_INVALID until their load starts. A row in LLS_ERROR is reloaded once (its file may have been written
+    or fixed since the document opened) and fails if it errs again. A nickname without a row fails at once:
+    no load will add it."""
     lt = _proto.library_types
     deadline = time.monotonic() + timeout
     api(_proto.library.LoadAllLibraries(type=[lt.LT_SYMBOL]))
+    reloaded = set()
     while True:
         rows = symbol_libraries(api)
         unknown = sorted(nicknames - rows.keys())
@@ -240,7 +258,11 @@ def wait_for_symbol_libraries(api, nicknames, timeout=60):
         states = {n: rows[n] for n in nicknames}
         if all(s == lt.LLS_LOADED for s in states.values()):
             return
-        if any(s == lt.LLS_ERROR for s in states.values()) or time.monotonic() > deadline:
+        failed = {n for n, s in states.items() if s == lt.LLS_ERROR}
+        if failed - reloaded:
+            reload_symbol_libraries(api, failed - reloaded)
+            reloaded |= failed
+        elif failed or time.monotonic() > deadline:
             names = {n: lt.LibraryLoadStatus.Name(s) for n, s in states.items()}
             raise RuntimeError(f"symbol libraries not loaded: {names}")
         time.sleep(0.1)
@@ -267,6 +289,48 @@ def project_root(path) -> Path:
     if not root.exists():
         raise ValueError(f"no such file: {root}")
     return root
+
+
+COPY_SKIPPED = (".git", ".svn", ".hg", "__pycache__", ".history")  # never copied with a project
+
+
+def copy_project(root, dest):
+    """Copy the project of root sheet `root` (its whole directory, without version-control data, backups,
+    caches, and lock files) to the new or empty directory `dest`, and point the copied library tables'
+    `${KIPRJMOD}` rows that leave the project at the original files. Returns (root sheet of the copy, number of
+    files copied, report lines)."""
+    source, dest = Path(root).parent.resolve(), Path(dest).expanduser().resolve()
+    if dest == source or source in dest.parents:
+        raise ValueError(f"{dest}: the copy must be outside the project directory {source}")
+    if dest.exists() and (not dest.is_dir() or any(dest.iterdir())):
+        raise ValueError(f"{dest}: not an empty directory")
+
+    def skipped(_, names):
+        return [n for n in names
+                if n in COPY_SKIPPED or n.endswith("-backups") or (n.startswith("~") and n.endswith(".lck"))]
+
+    shutil.copytree(source, dest, ignore=skipped, dirs_exist_ok=True)
+    lines = []
+    for table in ("sym-lib-table", "fp-lib-table"):
+        path = dest / table
+        if not path.is_file():
+            continue
+        text = path.read_text()
+        outside = sorted({uri for uri in _kiprjmod_uris(text)
+                          if not (source / uri).resolve().is_relative_to(source)})
+        for uri in outside:
+            absolute = str((source / uri).resolve())
+            text = text.replace(f"${{KIPRJMOD}}/{uri}", absolute.replace("\\", "\\\\").replace('"', '\\"'))
+            lines.append(f"{table}: ${{KIPRJMOD}}/{uri} is outside the project: the copy uses {absolute}")
+        if outside:
+            path.write_text(text)
+    files = sum(1 for p in dest.rglob("*") if p.is_file())
+    return dest / Path(root).name, files, lines
+
+
+def _kiprjmod_uris(text):
+    """The paths after `${KIPRJMOD}/` in the uri of each row of a library table's text."""
+    return re.findall(r'\(uri\s+"\$\{KIPRJMOD\}/((?:[^"\\]|\\.)*)"', text)
 
 
 # orphan servers

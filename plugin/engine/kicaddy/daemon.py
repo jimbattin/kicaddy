@@ -1,8 +1,8 @@
 """Session daemon behind the omp extension: one warm KiCad `api-server` per omp session.
 
 Protocol: one JSON object per line. Request {"id", "op", ...}; response {"id", "ok", "output", "images", "state"}
-(plus "fingerprint" for `status`). Ops: status, open, build, query, render, edit, shutdown. The daemon exits on
-stdin EOF (omp gone), SIGTERM, SIGHUP, or `shutdown`, and stops its server on the way out.
+(plus "fingerprint" for `status`). Ops: status, open, build, query, render, edit, board, shutdown. The daemon exits
+on stdin EOF (omp gone), SIGTERM, SIGHUP, or `shutdown`, and stops its server on the way out.
 
 An edit batch runs builder calls on the open project, built this session or opened, in two commits: the batch
 code runs inside the first, which holds the symbol placements (PlaceSymbolFromLibrary); the second sends the field
@@ -10,12 +10,17 @@ updates, the changed and deleted items, and the new items (a symbol placed insid
 for UpdateItems until that commit ends). An exception in the code drops the first; a failure in the second drops
 it and deletes the placed symbols. The model is loaded from the document before and after each batch; the netlist
 difference is reported, and when the batch declares `expect` (required for opened projects) a difference from it
-drops the batch and reopens the saved files; so does a new ERC or LINT line when the batch is `strict`. A batch
-starting on the document a batch last measured (same fingerprint) reuses that netlist, ERC and LINT. `render`
-writes the images of an opened project to kicaddy's cache, never into the project, and returns at most 4 crops
-as images. A project whose root sheet was saved by another KiCad release opens for query and render; `edit` is
-refused until `open` is sent with `upgrade`, because a save rewrites every sheet in the running release's file
-format.
+drops the batch and reads every sheet again from its saved file (RevertDocument); so does a new ERC or LINT line
+when the batch is `strict`. Library symbols a batch changes (Project.library_symbol) are saved as it runs; the
+batch then moves their placed symbols to the new version, and a dropped batch writes the library files back. A
+batch starting on the document a batch last measured (same fingerprint) reuses that netlist, ERC and LINT.
+`render` writes the images of an opened project to kicaddy's cache, never into the project, and returns at most 4
+crops as images; it reopens the project first after a batch, since a plot shows the files as first plotted
+(RevertDocument does not change that). A project whose root sheet was saved by another KiCad release opens for
+query and render; `edit` is refused until `open` is sent with `upgrade`, because a save rewrites every sheet in
+the running release's file format; `open` with `copy_to` copies the project directory and opens the copy instead.
+`board` updates the project's board from its schematic (schematic.Project.sync_board); a board saved by another
+release is refused the same way unless it is a dry run.
 """
 
 import builtins
@@ -150,6 +155,17 @@ class Session:
         self.project = schematic.Project.open(self.api, root)
         self.built, self.batches, self.foreign, self.upgrade = kept
 
+    def revert(self, snapshot):
+        """Undo a batch that ran: write back the library files it changed, put the model back to `snapshot`, and
+        read every sheet again from its saved file (RevertDocument; the document stays open). Returns the
+        "library:name" ids put back."""
+        project = self.project
+        restored = project.end_library_edits(keep=False)
+        project.restore(snapshot)
+        self.api(schematic._proto.editor.RevertDocument(document=project.root.document))
+        project.load()
+        return restored
+
     def close(self):
         stack, self.stack = self.stack, None
         self.api = self.directory = self.project = None
@@ -176,17 +192,10 @@ class Session:
             raise OpError(f"no sheet {stem!r}; sheets: {', '.join(s.path.stem for s in self.project.sheets)}")
         return found
 
-    def _foreign(self, root):
-        """(format version, saved by, running release) when the root sheet was last saved by another KiCad
-        release than the running one, else None. KiCad saves only its own file format."""
-        head = root.read_text(errors="replace")[:2000]
-        saved = re.search(r'\(generator_version "([^"]*)"\)', head)
-        ours = ".".join(self.current["full_version"].split(".")[:2])
-        if saved and saved[1] == ours:
-            return None
-        version = re.search(r"\(version (\d+)\)", head)
-        return (version[1] if version else "unknown", f"KiCad {saved[1]}" if saved else "another KiCad release",
-                ours)
+    def _foreign(self, path):
+        """(format version, saved by, running release) when the KiCad file at `path` was last saved by another
+        release than the running one, else None."""
+        return schematic.saved_release(path, self.current["full_version"])
 
     def root(self):
         """(root .kicad_sch path, root DocumentSpecifier) of the open document."""
@@ -253,25 +262,35 @@ class Session:
         except ValueError as e:
             raise OpError(str(e)) from None
         self._check_server()
-        if self.project is not None and self.built and self.project.root.path.resolve() == root:
+        lines = []
+        copy_to = request.get("copy_to")
+        if copy_to:  # a file copy: SaveCopyOfDocument and SaveDocumentAs write the root sheet only (10.99.0-7200)
+            try:
+                root, files, notes = runtime.copy_project(root, copy_to)
+            except (ValueError, OSError) as e:
+                raise OpError(str(e)) from None
+            lines += [f"copied {files} files to {root.parent}: the original is not opened or changed", *notes]
+        elif self.project is not None and self.built and self.project.root.path.resolve() == root:
             return {"output": "already open (built this session)"}
 
         self.ensure_server(root.parent)
         self.reset_documents()
         self.project = schematic.Project.open(self.api, root)
-        self.foreign, self.upgrade = self._foreign(root), request.get("upgrade") is True
+        self.foreign, self.upgrade = self._foreign(root), request.get("upgrade") is True or bool(copy_to)
         sheets = self.project.sheets
         symbols = sum(1 for s in sheets for p in s.placements.values() if not p.ref.startswith("#"))
-        lines = [f"opened {root} ({len(sheets)} sheet(s): {' '.join(s.hier_path for s in sheets)})",
-                 f"symbols: {symbols}"]
+        lines += [f"opened {root} ({len(sheets)} sheet(s): {' '.join(s.hier_path for s in sheets)})",
+                  f"symbols: {symbols}"]
         if self.foreign:
             version, saved, ours = self.foreign
             lines.append(f"file format: {version}, saved by {saved}; this is KiCad {ours}. " + (
+                f"The first committed kicaddy_edit batch rewrites every sheet of the copy in the {ours} format."
+                if copy_to else
                 f"upgrade: true given: the first committed kicaddy_edit batch rewrites every sheet in the {ours} "
                 f"format, which {saved} cannot open." if self.upgrade else
                 "kicaddy_query and kicaddy_render change nothing. kicaddy_edit is refused: a save rewrites every "
                 f"sheet in the {ours} format, which {saved} cannot open. Ask the user; when they agree, reopen "
-                "with upgrade: true."))
+                "with upgrade: true, or open a copy with copy_to."))
         if not self.foreign or self.upgrade:
             lines.append("edit with kicaddy_edit; pass expect")
         return {"output": "\n".join(lines)}
@@ -484,6 +503,7 @@ class Session:
         header = project.root.header
         buf = io.StringIO()
         placed = []  # (sheet, instance KIID) of symbols committed by the first commit
+        refreshed = []  # references of placed symbols moved to a library symbol the batch changed
         commit = None
         try:
             commit = api(e.BeginCommit(header=header))
@@ -501,6 +521,12 @@ class Session:
                 s.commit(staged=True)
             api(e.EndCommit(id=commit.id, action=e.CMA_COMMIT, message=f"kicaddy batch {number}", header=header))
             commit = None
+            if project.library_edits.symbols:
+                commit = api(e.BeginCommit(header=header))
+                refreshed = project.refresh_library_symbols()
+                api(e.EndCommit(id=commit.id, action=e.CMA_COMMIT, message=f"kicaddy batch {number}: library",
+                                header=header))
+                commit = None
         except (Exception, SystemExit):
             # exit() in a batch drops the batch like any error; _Stop (SIGTERM) still propagates
             error = _trace("<batch>")
@@ -511,11 +537,14 @@ class Session:
             for s in {s for s, _ in placed}:
                 with contextlib.suppress(Exception):
                     api(e.DeleteItems(header=s.header, item_ids=[i for t, i in placed if t is s]))
+            restored = project.end_library_edits(keep=False)
             project.restore(snapshot)
+            note = f"library symbols put back: {' '.join(sorted(restored))}\n" if restored else ""
             if self.fingerprint() == fingerprint:
-                raise OpError(f"{buf.getvalue()}{error}batch dropped: document unchanged") from None
-            self.reopen()
-            raise OpError(f"{buf.getvalue()}{error}batch dropped; reopened the saved files "
+                raise OpError(f"{buf.getvalue()}{error}{note}batch dropped: document unchanged") from None
+            api(e.RevertDocument(document=project.root.document))
+            project.load()
+            raise OpError(f"{buf.getvalue()}{error}{note}batch dropped; read the saved files again "
                           f"({'unchanged' if self._hashes() == hashes else 'CHANGED'})") from None
         finally:
             project.in_batch = False
@@ -535,40 +564,68 @@ class Session:
         if expect is not None:
             mismatch = netdiff.check(want, after, set(expect.get("add", {})))
             if mismatch:
-                self.reopen()
+                restored = self.revert(snapshot)
                 state = "unchanged" if self._hashes() == hashes else "CHANGED"
                 split = netdiff.split_hint(before, after, expect)
                 lines += [*report, "expect mismatch:", *(f"  {m}" for m in mismatch), *hints,
-                          *([split] if split else []), "batch dropped: the netlist change does not match expect; "
-                          f"reopened the saved files ({state})"]
+                          *([split] if split else []),
+                          *([f"library symbols put back: {' '.join(sorted(restored))}"] if restored else []),
+                          f"batch dropped: the netlist change does not match expect; read the saved files again "
+                          f"({state})"]
                 raise OpError("\n".join(line for line in lines if line))
 
-        violations = project.erc()
+        edited = set(project.library_edits.symbols)
+        violations = [v for v in project.erc() if not schematic.library_mismatch(v, edited)]
         new = [v for v in violations if self._erc_key(v) not in erc_before]
         issues = schematic.lint_issues(project)
         fresh = [i for i in issues if i not in lint_before]
         if request.get("strict") is True and (new or fresh):
-            self.reopen()
+            restored = self.revert(snapshot)
             state = "unchanged" if self._hashes() == hashes else "CHANGED"
             counts = [f"{len(n)} new {what}{'' if len(n) == 1 else 's'}"
                       for n, what in ((new, "ERC violation"), (fresh, "LINT line")) if n]
             lines += [*report, f"batch dropped: {' and '.join(counts)}",
                       *(f"  {schematic.format_violation(v)}" for v in new), *(f"  {i}" for i in fresh),
-                      f"reopened the saved files ({state})"]
+                      *([f"library symbols put back: {' '.join(sorted(restored))}"] if restored else []),
+                      f"read the saved files again ({state})"]
             raise OpError("\n".join(line for line in lines if line))
 
         api(schematic._proto.project.SaveDocument(document=project.root.document))
+        project.end_library_edits(keep=True)
+        if refreshed:  # ERC flags an updated symbol as unlike its library until the sheet is read again
+            api(e.RevertDocument(document=project.root.document))
+            project.load()
         self.measured = (self.fingerprint(), (after, flags_after, set(schematic.crossing_hints(project)),
                                               {self._erc_key(v) for v in violations}, set(issues)))
         self.batches = number
         self.plots_stale = True
         lines += [f"batch {number} committed (sheet {target.hier_path})", *report,
+                  *([f"library: {' '.join(sorted(edited))} saved; placed symbols moved to it: "
+                     f"{' '.join(refreshed) or 'none'}"] if edited else []),
                   "expect: matched" if expect is not None else "expect: not given"]
         lines += [f"ERC: {len(violations)} violation(s), {len(new)} new", *(f"  {schematic.format_violation(v)}"
                                                                          for v in new)]
         lines += [f"LINT: {len(issues)} issue(s), {len(fresh)} new", *(f"  {i}" for i in fresh)]
         lines.append(f"saved: {project.root.path.resolve()}")
         return {"output": "\n".join(line for line in lines if line)}
+
+    def op_board(self, request):
+        self.require_document()
+        dry_run = request.get("dry_run") is True
+        board = self.root()[0].with_suffix(".kicad_pcb")
+        foreign = board.exists() and self._foreign(board)
+        if foreign and not dry_run and not self.upgrade:
+            version, saved, ours = foreign
+            raise OpError(f"{board.name} is in file format {version}, saved by {saved}; a save rewrites it in that of "
+                          f"KiCad {ours}, which {saved} cannot open. Pass dry_run, or reopen with upgrade: true when "
+                          "the user has agreed")
+        try:
+            lines, ok = self.project.sync_board(dry_run, request.get("delete_extra") is True)
+        except ValueError as e:
+            raise OpError(str(e)) from None
+        if not ok:
+            raise OpError("\n".join(lines))
+        return {"output": "\n".join(lines)}
 
     def op_shutdown(self, request):
         self.close()

@@ -19,10 +19,13 @@ cropped PNG of each sheet to review its own drawing.
 - **Save a KiCad project.** `.kicad_pro`, one `.kicad_sch` per sheet, an empty `.kicad_pcb`, project-local library
   tables, and PNG, SVG and PDF plots with a cropped PNG per sheet.
 - **Generate missing symbols.** A part the stock libraries lack gets a symbol generated from a pin table (JSON)
-  into a project symbol library.
+  into a project symbol library; a library symbol that is close (a stock one, say) can be copied there instead.
 - **Edit existing projects.** With the omp / pi extension, a project (built by kicaddy or not) can be opened,
   queried, rendered, and edited in batches. Each batch states the netlist change it intends, and is dropped if the
-  actual change differs.
+  actual change differs. A batch can also change the pins and fields of a project library's symbol; the placed
+  parts follow. A project can be opened as a copy, leaving the original untouched.
+- **Fill the board.** The board is updated from the schematic (footprints added and changed, pad nets set) with
+  KiCad's Update PCB from Schematic (KiCad 10.99.0-7200 or later). Layout and routing stay with the user.
 - **Export a BOM.** A grouped CSV (Reference, Value, Footprint, Qty, MPN, Manufacturer, Datasheet, DNP).
 - **Keep KiCad warm.** The extension runs one `kicad-cli api-server` per agent session and stops it when the
   session ends.
@@ -120,6 +123,7 @@ The extension gives the agent these tools:
 | `kicaddy_query` | symbols, nets, ERC, lint and drawn items of the open project; pin positions of library symbols |
 | `kicaddy_render` | cropped PNGs of the sheets, or of one region |
 | `kicaddy_edit` | a batch of changes to the open project, checked against the netlist change it declares |
+| `kicaddy_board` | update the project's board from its schematic: footprints added and changed, pad nets set |
 
 and these commands:
 
@@ -148,8 +152,10 @@ kicaddy bom /tmp/ne555
 | `kicaddy config kicad [CHOICE]` | show or save the KiCad choice |
 | `kicaddy run SCRIPT [ARGS…]` | run a design `build.py` |
 | `kicaddy pins LIB:SYM…` | print the pin positions, body box and field positions of library symbols |
-| `kicaddy symbol TABLE.json… --dir PROJECT` | generate symbols from pin tables into a project library |
+| `kicaddy symbol TABLE.json… --dir PROJECT` | generate symbols from pin tables, or copy library symbols (`--copy`), into a project library |
 | `kicaddy bom PROJECT` | write a grouped BOM CSV |
+| `kicaddy copy PROJECT DEST` | copy a project into a new directory, to change it without touching the original |
+| `kicaddy board PROJECT` | update a project's board from its schematic (KiCad 10.99.0-7200 or later) |
 | `kicaddy view FILE` | open a schematic in KiCad's schematic editor on the isolated configuration |
 | `kicaddy sweep` | stop KiCad servers left behind by a killed session |
 

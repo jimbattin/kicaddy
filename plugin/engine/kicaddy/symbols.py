@@ -305,22 +305,55 @@ def has_library(directory, library):
         return False
 
 
-def _library_text(path, specs):
-    """New text of `path` with `specs` replacing same-named symbols, plus the symbol names in order."""
+def _library_text(path, entries):
+    """New text of `path` with `entries` ([(name, block)]) replacing same-named symbols, plus the symbol names
+    in order."""
     blocks = []
     if path.exists():
         text = path.read_text()
         what = f"{path}: not a symbol library; not overwritten"
         if not text.lstrip().startswith("(kicad_symbol_lib"):
             raise ValueError(what)
-        replaced = {s.name for s in specs}
+        replaced = {name for name, _ in entries}
         for start, end in _children(text, what):
             name = _string_after(text[start:end], "symbol")
             if name is not None and name not in replaced:
                 blocks.append((name, text[start:end]))
-    blocks += [(s.name, symbol_text(s)) for s in specs]
+    blocks += entries
     body = "".join(f"\t{block}\n" for _, block in blocks)
     return LIB_HEADER + body + ")\n", [name for name, _ in blocks]
+
+
+def symbol_blocks(text, what="not a symbol library"):
+    """{name: block} of the top-level symbols of a symbol library's text."""
+    found = {}
+    for a, b in _children(text, what):
+        name = _string_after(text[a:b], "symbol")
+        if name is not None:
+            found[name] = text[a:b]
+    return found
+
+
+def renamed(block, old, new):
+    """`block` (one symbol) renamed from `old` to `new`, its unit symbols (`old_1_1`) with it."""
+    pattern = r'\(symbol\s+"' + re.escape(old) + r'(_\d+_\d+)?"'
+    return re.sub(pattern, lambda m: f'(symbol {_quote(new + (m[1] or ""))}', block)
+
+
+def extends(block):
+    """The name of the symbol `block` is derived from, or None."""
+    m = re.search(r'\(extends\s+"((?:[^"\\]|\\.)*)"\)', block)
+    return re.sub(r"\\(.)", r"\1", m.group(1)) if m else None
+
+
+@dataclass
+class Copy:
+    """A symbol copied from another library: `block` already renamed to `name`, and the symbols it is derived
+    from (`parents`, [(name, block)]), which the library must hold under their own names."""
+    library: str
+    name: str
+    block: str
+    parents: list
 
 
 def _table_text(text, path, library):
@@ -342,17 +375,34 @@ def _table_text(text, path, library):
     return f"{head}  {row}\n{text[close:]}", f"added {library}"
 
 
-def write(directory, specs):
-    """Merge `specs` into `<library>.kicad_sym` files in `directory` and register each library in its
-    `sym-lib-table`; returns report lines. Validates everything before writing anything."""
+def write(directory, specs, copies=()):
+    """Merge `specs` (pin tables) and `copies` (Copy) into `<library>.kicad_sym` files in `directory` and
+    register each library in its `sym-lib-table`; returns report lines. Validates everything before writing
+    anything. A parent of a copy is added when the library lacks it, and refused when it has another symbol of
+    that name."""
     directory = Path(directory)
-    keys = [(s.library, s.name) for s in specs]
+    keys = [(s.library, s.name) for s in specs] + [(c.library, c.name) for c in copies]
     for key in keys:
         if keys.count(key) > 1:
             raise ValueError(f"{key[0]}:{key[1]} is given twice")
+    for c in copies:
+        if not IDENTIFIER.match(c.library) or not IDENTIFIER.match(c.name):
+            raise ValueError(f"{c.library}:{c.name}: letters, digits, and _ . + - only")
     by_library = {}
     for s in specs:
-        by_library.setdefault(s.library, []).append(s)
+        by_library.setdefault(s.library, []).append((s.name, symbol_text(s)))
+    for c in copies:
+        path = directory / f"{c.library}.kicad_sym"
+        existing = symbol_blocks(path.read_text(), f"{path}: not a symbol library") if path.exists() else {}
+        entries = by_library.setdefault(c.library, [])
+        for name, block in c.parents:
+            if name in {n for n, _ in entries}:
+                continue
+            if name not in existing:
+                entries.append((name, block))
+            elif existing[name] != block:
+                raise ValueError(f"{path} has another symbol {name!r}; {c.name} is derived from the copied one")
+        entries.append((c.name, c.block))
     table_path = directory / "sym-lib-table"
     table = table_path.read_text() if table_path.exists() else EMPTY_TABLE
     files, report = [], []

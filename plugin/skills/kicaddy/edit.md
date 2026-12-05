@@ -10,7 +10,13 @@ session or `kicaddy_open` opened.
 and edit. When the files were saved by another KiCad release (stable 10.0, say), its output has a
 `file format:` line and `kicaddy_edit` is refused: KiCad saves only its own format, so the first committed
 batch would rewrite every sheet in a format that release cannot open. Query and render change nothing. Tell
-the user, and only when they agree reopen with `upgrade: true`.
+the user, and only when they agree reopen with `upgrade: true`, or open a copy with `copy_to` (below).
+
+`copy_to: "<new or empty directory>"` copies the whole project directory there (without version-control data,
+backups and lock files) and opens the copy, editable whatever release saved it: the original is not opened
+or changed. Library table rows that point outside the project are made absolute in the copy, and listed. Use
+it to try a change, or to work on a project the user wants kept as it is. Without the tools:
+`kicaddy copy <project> <dir>`.
 
 ## Query
 
@@ -61,13 +67,32 @@ sheet's pins and ends with `+N on other sheets`.
   These work only on items in the document when the batch started; a symbol placed in the batch is placed at
   its final position instead. `s.flags(ref, dnp=None, exclude_from_bom=None, exclude_from_board=None)`
   (Methods) works on both; a batch that only changes flags has `expect` `{}`.
+- **Library symbols.** `sym = project.library_symbol("mylib:Name")` edits a symbol of a project library in
+  the batch; `print(sym)` lists its pins (`pin <number> <name> (x, y) <side> <type> length <n>`, grid units
+  from the symbol origin, Y down, as `kicaddy pins`) and fields. Each change is saved to the library file:
+  - `sym.pin(number, name=None, type=None, at=None, side=None, length=None, visible=None)`: types as in pin
+    tables (`input`, `power_in`, …), `side` the body side the pin is on, `at` its connection point (whole
+    units);
+  - `sym.add_pin(number, name, type, at, side, length=2)` (single-unit symbols), `sym.remove_pin(number)`;
+  - `sym.field(name, text)`: an existing library field (`Reference` is the prefix, `Footprint`, …).
+  When the batch commits, every placed symbol of it, on every sheet, moves to the new version (the report
+  names them); declare the netlist change: `remove_pins` `["U1.2"]` for a removed pin, `add_pins`
+  `["U1.41"]` for a new one (with `connect` to wire it). Renaming a pin or changing its type is `{}`; a wire
+  or no-connect flag at a removed pin stays and shows up in ERC. A dropped batch writes the library files
+  back. Stock libraries are read-only, and a derived symbol (`Timer:NE555P` is derived from `NE555`) has
+  its parent's pins: copy the symbol into a project library first with
+  `kicaddy symbol --copy Timer:NE555P mylib:NE555P_custom --dir <project dir>` (it copies the parent along,
+  under its own name), then build or reopen so the new row is read, place `mylib:…`, and edit it. Library
+  rows are read when a project opens: after `kicaddy symbol` adds a library to an opened project, open it
+  again (a rewritten file of a library already in the table is read again by itself).
 - **`expect`** declares the netlist change of a batch. Always pass it; `{}` for a layout-only change. It is
   required for projects from `kicaddy_open`; when the change differs, the batch is dropped and the saved files
-  are reopened. Keys, all optional:
+  are read again. Keys, all optional:
   - `add` `{ref: value}`, `remove` `[ref]`, `values` `{ref: new value}`;
   - `connect` `{"C8.1": target}`: the pin joins `target`, a `"REF.PIN"`, an existing net name, or a new net
     name; `disconnect` `["R5.1"]`;
-  - `rename` `{"/VPP_ON": "/VPP_EN"}` (full net names).
+  - `rename` `{"/VPP_ON": "/VPP_EN"}` (full net names);
+  - `add_pins`, `remove_pins` `["U1.41"]`: pins a library symbol edit adds to or removes from placed parts.
   Pins of added parts left unconnected need not be declared. A new net is named by connecting one of its pins
   to the full name (a local label `PRE_OUT` on sheet `power_analog` is `/power_analog/PRE_OUT`, a global label
   or power symbol its bare name) and the others to that pin.
@@ -86,7 +111,7 @@ sheet's pins and ends with `+N on other sheets`.
   `expect`: `{"add": {"R10": "100"}, "disconnect": ["R3.1"], "connect": {"R10.1": "U1.3", "R10.2": "R3.1"}}`.
   Without `disconnect` the batch is dropped and a `hint:` line says so.
 - **`strict: true`** drops a batch that adds an ERC violation or a LINT line (`batch dropped: 1 new LINT line`,
-  then the lines) and reopens the saved files, as for an `expect` mismatch.
+  then the lines) and reads the saved files again, as for an `expect` mismatch.
 - A committed batch saves the files and reports `netlist: …` (component and net changes, or `unchanged`), a
   `flags: <ref> <flags set, or none>` line per part whose flags changed, `expect: matched`, and the ERC and
   LINT totals with the issues the batch added. Any exception, or `exit()`, drops the whole batch and leaves the

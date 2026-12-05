@@ -26,7 +26,8 @@ show, turn, align, or change the text of a field), `flags` (do not populate, exc
 library tables, datasheets/ and analysis/); `run()` builds into it.
 `Project.open` loads an existing project into the same model (`Schematic.load`, text boxes, frames and tables
 included), where an edit batch may also `move`, `remove`, `remove_wire`, `remove_label`, `remove_no_connect`,
-`note_text`, `remove_note` items already in the document and `Project.rename_net`. `commit` adds junctions
+`note_text`, `remove_note` items already in the document and `Project.rename_net`, and change a project library's
+symbol (`Project.library_symbol`, LibrarySymbol: pins and fields; the placed symbols follow). `commit` adds junctions
 where KiCad's rule finds 3+ wire directions or pins meeting (sch_geometry.junctions) and deletes the dots an edit
 leaves without one. `lint` reports overlapping bodies and text, fields over their own symbol's drawing, and wires
 crossing pins, bodies, and text (sch_geometry.lint); a text box counts as text with its frame as the box.
@@ -35,9 +36,12 @@ Requires the runtime set up by `kicaddy doctor`; run a design script with `kicad
 """
 
 import argparse
+import contextlib
 import copy
+import importlib
 import json
 import math
+import os
 import re
 import sys
 import tempfile
@@ -328,6 +332,100 @@ def run_erc(api, document):
     return list(api(_proto.sch_tasks.GetErcTaskResult(token=token)).violations)
 
 
+# Routine lines of KiCad's Update PCB from Schematic report: what it does to each footprint and net. The rest are
+# the errors and warnings it counts, and anything it says that this list does not know.
+BOARD_ROUTINE = ("Processing ", "Add ", "Added ", "Change ", "Changed ", "Update ", "Updated ", "Connect ",
+                 "Connected ", "Reconnect ", "Reconnected ", "Disconnect ", "Disconnected ", "Remove ", "Removed ",
+                 "Footprint of ", "Total warnings")
+BOARD_LIST = 40  # names or changes one line of a board sync report shows
+
+
+def saved_release(path, full_version):
+    """(format version, "KiCad 10.0", "10.99") when the KiCad file at `path` was last saved by another release
+    than the running one (`full_version`), else None. KiCad saves only its own file format."""
+    head = Path(path).read_text(errors="replace")[:2000]
+    saved = re.search(r'\(generator_version "([^"]*)"\)', head)
+    ours = ".".join(full_version.split(".")[:2])
+    if saved and saved[1] == ours:
+        return None
+    version = re.search(r"\(version (\d+)\)", head)
+    return (version[1] if version else "unknown", f"KiCad {saved[1]}" if saved else "another KiCad release", ours)
+
+
+def board_footprints(api, board):
+    """{ref: {"value", "footprint" ("Lib:Name"), "fields" ({name: text}: Datasheet, Description, user fields),
+    "flags" ("dnp no-bom"), "pads" ({pad number: net name})}} of the footprints on the open `board`."""
+    bt = importlib.import_module("board.board_types_pb2")
+    found = {}
+    header = _proto.types.ItemHeader(document=board)
+    for item in api(_proto.editor.GetItems(header=header, types=[_proto.enums.KOT_PCB_FOOTPRINT])).items:
+        f = _unpack(item, bt.FootprintInstance)
+        pads, fields = {}, {"Datasheet": f.datasheet_field.text.text.text,
+                            "Description": f.description_field.text.text.text}
+        for child in f.definition.items:
+            if child.Is(bt.Pad.DESCRIPTOR):
+                pad = _unpack(child, bt.Pad)
+                pads[pad.number] = pad.net.name
+            elif child.Is(bt.Field.DESCRIPTOR):
+                field = _unpack(child, bt.Field)
+                fields[field.name] = field.text.text.text
+        a, lib = f.attributes, f.definition.id
+        found[f.reference_field.text.text.text] = {
+            "value": f.value_field.text.text.text, "footprint": f"{lib.library_nickname}:{lib.entry_name}",
+            "fields": fields, "pads": pads,
+            "flags": " ".join(n for n, on in (("dnp", a.do_not_populate), ("no-bom", a.exclude_from_bill_of_materials))
+                              if on)}
+    return found
+
+
+def _changes(old, new):
+    """'key a -> b' for each key of two dicts whose value differs; '-' for a missing one."""
+    return [f"{k} {old.get(k) or '-'} -> {new.get(k) or '-'}" for k in sorted(old.keys() | new.keys(), key=_ref_order)
+            if old.get(k) != new.get(k)]
+
+
+def _ref_order(ref):
+    """Sort key: R2 before R10."""
+    m = re.fullmatch(r"(.*?)(\d+)", ref)
+    return (m[1], int(m[2])) if m else (ref, -1)
+
+
+def _listed(label, items, sep=" "):
+    """'  label: a b c', at most BOARD_LIST items and the number left out."""
+    more = f" (and {len(items) - BOARD_LIST} more)" if len(items) > BOARD_LIST else ""
+    return f"  {label}: {sep.join(items[:BOARD_LIST])}{more}"
+
+
+def board_changes(before, after, from_schematic):
+    """Report lines of the footprints `after` adds, removes, and changes against `before` (board_footprints),
+    and of those on it that `from_schematic` (the references the schematic puts on the board) lacks."""
+    added = sorted(after.keys() - before.keys(), key=_ref_order)
+    removed = sorted(before.keys() - after.keys(), key=_ref_order)
+    changed, refs = [], set()
+    for ref in sorted(before.keys() & after.keys(), key=_ref_order):
+        old, new = before[ref], after[ref]
+        found = [f"{key} {old[key] or '-'} -> {new[key] or '-'}" for key in ("value", "footprint", "flags")
+                 if old[key] != new[key]]
+        found += [f"{label} {', '.join(c)}" for label, c in (("fields", _changes(old["fields"], new["fields"])),
+                                                              ("pad nets", _changes(old["pads"], new["pads"]))) if c]
+        if found:
+            refs.add(ref)
+            changed.append(f"{ref} {', '.join(found)}")
+    lines = [f"footprints: {len(after)} on the board, {len(added)} added, {len(removed)} removed, "
+             f"{len(refs)} changed"]
+    if added:
+        lines += [_listed("added", added),
+                  "  (new footprints sit in a group beside the board origin; placing them is layout work)"]
+    if removed:
+        lines.append(_listed("removed", removed))
+    if changed:
+        lines.append(_listed("changed", changed, "; "))
+    extra = sorted(after.keys() - set(from_schematic), key=_ref_order)
+    if extra:
+        lines.append(_listed("not from the schematic, kept (delete_extra removes them)", extra))
+    return lines
+
+
 class Project:
     """One KiCad project in `directory`: the root sheet `root` (a Schematic), its child sheets, and what they
     share: references, power-symbol numbering, net classes, the title block, and the board file."""
@@ -365,6 +463,7 @@ class Project:
         self.files = {name}  # sheet file stems in use
         self.in_batch = False  # set by the daemon while an edit batch runs
         self.script = None  # the design script (run()), for the library hint
+        self.library_edits = _LibraryEdits()  # library_symbol() changes of the running edit batch
 
     @classmethod
     def open(cls, api, root):
@@ -477,6 +576,7 @@ class Project:
         if not board.exists():
             doc = self.api(_proto.project.CreateDocument(type=t.DOCTYPE_PCB, path=str(board))).document
             self.api(_proto.project.SaveDocument(document=doc))
+            self.api(_proto.project.CloseDocument(document=doc))
         self.api(_proto.project.SaveDocument(document=self.root.document))
 
     def netlist(self):
@@ -486,6 +586,53 @@ class Project:
     def erc(self):
         """ERC violations over every sheet."""
         return run_erc(self.api, self.root.document)
+
+    def sync_board(self, dry_run=False, delete_extra=False):
+        """Update the board `<name>.kicad_pcb` from the schematic, as KiCad's Update PCB from Schematic (matched
+        by symbol UUID): add footprints, change footprints and values, set pad nets, and with `delete_extra`
+        remove the footprints no symbol places. The board is read from its file and closed again, so changes
+        made to it outside kicaddy are kept. Saved unless `dry_run` or KiCad reports an error. Returns
+        (report lines, True unless KiCad reported an error)."""
+        try:
+            annotation = importlib.import_module("common.commands.annotation_commands_pb2")
+        except ModuleNotFoundError:
+            raise ValueError("this KiCad build has no UpdateBoardFromSchematic: board sync needs a KiCad "
+                             "10.99.0-7200 or later nightly") from None
+        t = _proto.types
+        path = self.directory / f"{self.name}.kicad_pcb"
+        opener = _proto.project.OpenDocument if path.exists() else _proto.project.CreateDocument
+        board = self.api(opener(type=t.DOCTYPE_PCB, path=str(path))).document
+        try:
+            before = board_footprints(self.api, board)
+            settings = annotation.ForwardAnnotationSettings(match_mode=annotation.AMM_UUID, update_footprints=True,
+                                                            update_fields=True,
+                                                            delete_extra_footprints=delete_extra)
+            result = self.api(annotation.UpdateBoardFromSchematic(board=board, schematic=self.root.document,
+                                                                  settings=settings))
+            after = board_footprints(self.api, board)
+            ok = not result.error_count
+            if ok and not dry_run:
+                self.api(_proto.project.SaveDocument(document=board))
+        finally:  # unsaved changes go with the document
+            self.api(_proto.project.CloseDocument(document=board))
+        flags = self.part_flags()
+        lines = [f"board: {path.resolve()}",
+                 f"KiCad: {result.error_count} error(s), {result.warning_count} warning(s)"]
+        said = [line for line in (s.strip() for s in result.report.splitlines())
+                if line and not line.startswith(BOARD_ROUTINE)]
+        lines += [f"  {line}" for line in said[:BOARD_LIST]]
+        if len(said) > BOARD_LIST:
+            lines.append(f"  (and {len(said) - BOARD_LIST} more)")
+        lines += board_changes(before, after, [r for r in self.components() if "no-board" not in flags.get(r, "")])
+        if not ok:
+            lines.append("not saved: KiCad reported errors; the board file is unchanged. A part without a "
+                         "footprint needs footprint= (or exclude_from_board=True); a footprint KiCad cannot find "
+                         "needs its Library:Name corrected")
+        elif dry_run:
+            lines.append("dry run: the board file is unchanged")
+        else:
+            lines.append(f"saved: {path.resolve()}")
+        return lines, ok
 
     def snapshot(self):
         """Copy of the builder state an edit batch changes, for restore()."""
@@ -500,6 +647,250 @@ class Project:
         for s, state in zip(self.sheets, sheets):
             for k, v in state.items():
                 setattr(s, k, v)
+
+    def library_symbol(self, lib_id):
+        """The symbol `lib_id` ("library:name") of a writable library, for changing its pins and fields in an
+        edit batch (LibrarySymbol). The batch puts the placed symbols of it on the new version."""
+        if not self.in_batch:
+            raise ValueError("library_symbol() is available in a kicaddy_edit batch")
+        return LibrarySymbol(self, lib_id)
+
+    def refresh_library_symbols(self):
+        """Put every placed symbol of a library symbol this batch changed on the library's new version (each
+        unit, every sheet); returns their references."""
+        edits = self.library_edits
+        if not edits.symbols:
+            return []
+        sch, t = _proto.sch, _proto.types
+        ids = [t.LibraryIdentifier(library_nickname=i.split(":", 1)[0], entry_name=i.split(":", 1)[1])
+               for i in sorted(edits.symbols)]
+        found = self.api(_proto.library.GetItemsFromLibrary(type=_proto.library_types.LT_SYMBOL,
+                                                            document=self.root.document, item_ids=ids)).items
+        new = {_lib_id(s.id): s for s in (_unpack(item, sch.SchematicSymbol) for item in found)}
+        refs = set()
+        for s in self.sheets:
+            updates = []
+            for item in self.api(_proto.editor.GetItems(header=s.header, types=[_proto.enums.KOT_SCH_SYMBOL])).items:
+                instance = _unpack(item, sch.SchematicSymbolInstance)
+                definition = new.get(_lib_id(instance.definition.id))
+                if definition is not None:
+                    instance.definition.CopyFrom(definition)
+                    updates.append(_pack(instance))
+                    refs.add(instance.reference_field.text.text)
+            if updates:
+                r = self.api(_proto.editor.UpdateItems(header=s.header, items=updates))
+                _check(r.updated_items, r.status, "update placed symbols from the library")
+        return sorted(refs, key=_ref_order)
+
+    def end_library_edits(self, keep):
+        """Close the symbol document of the batch's library edits; unless `keep`, write their library files back
+        as they were before the batch and reload those libraries. Returns the changed "library:name" ids."""
+        edits, self.library_edits = self.library_edits, _LibraryEdits()
+        if edits.document is not None:
+            with contextlib.suppress(RuntimeError):
+                self.api(_proto.project.CloseDocument(document=edits.document))
+        if not keep and edits.files:
+            for path, data in edits.files.items():
+                path.write_bytes(data)
+            runtime.reload_symbol_libraries(self.api, edits.nicknames)
+        return edits.symbols
+
+
+def _lib_id(identifier):
+    return f"{identifier.library_nickname}:{identifier.entry_name}"
+
+
+def library_mismatch(violation, lib_ids):
+    """True for ERC's "Symbol 'X' doesn't match copy in library 'L'" about one of `lib_ids`: an updated placed
+    symbol carries it until the sheet is saved and read again, though it matches the library."""
+    m = re.fullmatch(r"Symbol '(.*)' doesn't match copy in library '(.*)'", violation.description)
+    return bool(m) and f"{m[2]}:{m[1]}" in lib_ids
+
+
+class _LibraryEdits:
+    """What the library_symbol() calls of one edit batch changed."""
+
+    def __init__(self):
+        self.files = {}  # library file -> its bytes before the batch
+        self.nicknames = set()  # libraries changed
+        self.symbols = set()  # "library:name" changed
+        self.lib_id = None  # the symbol open in KiCad's symbol editor document (one at a time)
+        self.document = None
+
+
+# pin type word (as in pin tables) -> ElectricalPinType; the side of the body a pin is on -> its orientation, the
+# direction from its connection point toward the body
+PIN_TYPES = {"input": "EPT_INPUT", "output": "EPT_OUTPUT", "bidirectional": "EPT_BIDIRECTIONAL",
+             "tri_state": "EPT_TRISTATE", "passive": "EPT_PASSIVE", "free": "EPT_FREE",
+             "unspecified": "EPT_UNSPECIFIED", "power_in": "EPT_POWER_INPUT", "power_out": "EPT_POWER_OUTPUT",
+             "open_collector": "EPT_OPEN_COLLECTOR", "open_emitter": "EPT_OPEN_EMITTER",
+             "no_connect": "EPT_NO_CONNECT", "not_connected": "EPT_NO_CONNECT"}
+PIN_SIDES = {"left": "SPO_RIGHT", "right": "SPO_LEFT", "top": "SPO_DOWN", "bottom": "SPO_UP"}
+
+
+class LibrarySymbol:
+    """A symbol of a writable symbol library, changed through KiCad's symbol editor document in an edit batch
+    (Project.library_symbol). Each change is saved to the library file at once; when the batch commits, its
+    placed symbols move to the new version (their pins as the netlist check sees them), and when it is dropped
+    the library files are written back. Coordinates are grid units from the symbol origin, Y down, as
+    `kicaddy pins` prints them; `side` is the side of the body a pin is on."""
+
+    def __init__(self, project, lib_id):
+        if not isinstance(lib_id, str) or lib_id.count(":") != 1:
+            raise ValueError(f"library symbol {lib_id!r}: give \"library:name\"")
+        self.project, self.lib_id = project, lib_id
+        self.library, self.name = lib_id.split(":")
+        api = project.api
+        if self.library not in runtime.symbol_libraries(api):
+            raise ValueError(runtime.unknown_library(self.library, runtime.symbol_libraries(api)))
+        runtime.wait_for_symbol_libraries(api, {self.library})
+        entry = runtime.symbol_library_rows(api)[self.library].entry  # `writable` is known once it is loaded
+        if not entry.writable:
+            raise ValueError(f"library {self.library!r} is read-only: copy the symbol into a project library "
+                             f"first (kicaddy symbol --copy {lib_id} <library>:{self.name} --dir <project>)")
+        self.file = Path(os.path.expandvars(entry.uri.replace("${KIPRJMOD}", str(project.directory)))).resolve()
+        self._open()
+        symbol = _unpack(self._items("KOT_LIB_SYMBOL")[0], _proto.sch.SchematicSymbol)
+        if symbol.HasField("extends") and symbol.extends.entry_name:
+            raise ValueError(f"{lib_id} is derived from {self.library}:{symbol.extends.entry_name}, whose pins it "
+                             "uses: change that symbol")
+        self.units = symbol.unit_count or 1
+
+    def _open(self):
+        edits = self.project.library_edits
+        if edits.lib_id != self.lib_id:  # KiCad keeps one symbol document open; opening another replaces it
+            try:
+                edits.document = self.project.api(_proto.project.OpenDocument(
+                    type=_proto.types.DOCTYPE_SYMBOL, path=self.lib_id)).document
+            except RuntimeError as e:
+                raise ValueError(f"cannot open {self.lib_id}: {e}") from None
+            edits.lib_id = self.lib_id
+        self.header = _proto.types.ItemHeader(document=edits.document)
+
+    def _items(self, kind):
+        self._open()
+        return list(self.project.api(_proto.editor.GetItems(header=self.header,
+                                                            types=[getattr(_proto.enums, kind)])).items)
+
+    def _pins(self):
+        found = {}
+        for item in self._items("KOT_SCH_PIN"):
+            pin = _unpack(item, _proto.sch.SchematicPin)
+            found.setdefault(pin.number, []).append(pin)
+        return found
+
+    def _pin(self, number):
+        pins = self._pins().get(str(number), [])
+        if len(pins) != 1:
+            raise ValueError(f"{self.lib_id} has {'no' if not pins else len(pins)} pin(s) numbered {number!r}")
+        return pins[0]
+
+    def _fields(self):
+        return {f.name: f for f in (_unpack(i, _proto.sch.SchematicField) for i in self._items("KOT_SCH_FIELD"))}
+
+    def _save(self):
+        edits = self.project.library_edits
+        if self.file not in edits.files:
+            edits.files[self.file] = self.file.read_bytes()
+        try:
+            self.project.api(_proto.project.SaveDocument(document=edits.document))
+        except RuntimeError as e:
+            raise ValueError(f"{self.lib_id}: {e}") from None
+        edits.nicknames.add(self.library)
+        edits.symbols.add(self.lib_id)
+
+    def __str__(self):
+        sch, t = _proto.sch, _proto.types
+        lines = [f"{self.lib_id}  units={self.units}"]
+        pins = self._pins()
+        for number in sorted(pins, key=_ref_order):
+            for pin in pins[number]:
+                orientation = sch.SchematicPinOrientation.Name(pin.orientation)
+                side = next((s for s, o in PIN_SIDES.items() if o == orientation), "?")
+                kind = t.ElectricalPinType.Name(pin.electrical_type)
+                kind = next((k for k, v in PIN_TYPES.items() if v == kind), kind)
+                lines.append(f"  pin {pin.number:>3} {pin.name or '~':12s} {_xy(_point(pin.position))} {side} {kind} "
+                             f"length {_grid(pin.length.value_nm):g}{'' if pin.visible else ' hidden'}")
+        lines += [f"  field {name} {field.text.text!r}" for name, field in self._fields().items()]
+        return "\n".join(lines)
+
+    def _set_pin(self, pin, name, type, at, side, length, visible):
+        sch, t = _proto.sch, _proto.types
+        if name is not None:
+            if not isinstance(name, str) or any(c.isspace() for c in name):
+                raise ValueError(f"pin name {name!r}: a string without spaces (\"\" for none)")
+            pin.name = name
+        if type is not None:
+            if type not in PIN_TYPES:
+                raise ValueError(f"pin type {type!r}: one of {', '.join(PIN_TYPES)}")
+            pin.electrical_type = t.ElectricalPinType.Value(PIN_TYPES[type])
+        if at is not None:
+            x, y = at
+            if x != int(x) or y != int(y):
+                raise ValueError(f"pin at {at}: whole grid units, or it does not connect")
+            pin.position.x_nm, pin.position.y_nm = round(x * GRID_MM * 1e6), round(y * GRID_MM * 1e6)
+        if side is not None:
+            if side not in PIN_SIDES:
+                raise ValueError(f"pin side {side!r}: one of {', '.join(PIN_SIDES)}")
+            pin.orientation = sch.SchematicPinOrientation.Value(PIN_SIDES[side])
+        if length is not None:
+            pin.length.value_nm = round(length * GRID_MM * 1e6)
+        if visible is not None:
+            pin.visible = bool(visible)
+
+    def pin(self, number, name=None, type=None, at=None, side=None, length=None, visible=None):
+        """Change pin `number`: its name, electrical type (as in pin tables), connection point `at`, the body
+        `side` it is on, its length (grid units), or whether it is shown."""
+        pin = self._pin(number)
+        self._set_pin(pin, name, type, at, side, length, visible)
+        r = self.project.api(_proto.editor.UpdateItems(header=self.header, items=[_pack(pin)]))
+        _check(r.updated_items, r.status, f"{self.lib_id} pin {number}")
+        self._save()
+
+    def add_pin(self, number, name, type, at, side, length=2):
+        """A new pin `number` with its connection point at `at` on the body's `side`; text sizes as the symbol's
+        other pins. Only for single-unit symbols: the API does not say which unit a pin belongs to."""
+        if self.units > 1:
+            raise ValueError(f"{self.lib_id} has {self.units} units: add_pin() works on single-unit symbols")
+        pins = self._pins()
+        if str(number) in pins:
+            raise ValueError(f"{self.lib_id} already has pin {number}")
+        pin = _proto.sch.SchematicPin()
+        template = next(iter(pins.values()), None)
+        if template:
+            pin.CopyFrom(template[0])
+            pin.ClearField("id")
+            pin.ClearField("alternates")
+        else:
+            pin.name_text_size.value_nm = pin.number_text_size.value_nm = 1_270_000
+            pin.shape, pin.visible = _proto.sch.SPS_LINE, True
+        pin.number = str(number)
+        self._set_pin(pin, name, type, at, side, length, True)
+        r = self.project.api(_proto.editor.CreateItems(header=self.header, items=[_pack(pin)]))
+        _check(r.created_items, r.status, f"{self.lib_id} add pin {number}")
+        self._save()
+
+    def remove_pin(self, number):
+        """Delete pin `number`; a wire or no-connect flag at it on a sheet is left in place."""
+        pin = self._pin(number)
+        r = self.project.api(_proto.editor.DeleteItems(header=self.header, item_ids=[pin.id]))
+        e, t = _proto.editor, _proto.types
+        if r.status != t.IRS_OK or any(d.status != e.IDS_OK for d in r.deleted_items):
+            raise RuntimeError(f"{self.lib_id} remove pin {number}: {t.ItemRequestStatus.Name(r.status)} "
+                               f"{[e.ItemDeletionStatus.Name(d.status) for d in r.deleted_items]}")
+        self._save()
+
+    def field(self, name, text):
+        """Set the text of library field `name` (Reference is the prefix, e.g. "U"; Value, Footprint, Datasheet,
+        Description, or a user field the symbol has): placed symbols take it when they keep the library's."""
+        fields = self._fields()
+        if name not in fields:
+            raise ValueError(f"{self.lib_id} has no field {name!r}; fields: {', '.join(fields)}")
+        found = fields[name]
+        found.text.text = str(text)
+        r = self.project.api(_proto.editor.UpdateItems(header=self.header, items=[_pack(found)]))
+        _check(r.updated_items, r.status, f"{self.lib_id} field {name}")
+        self._save()
 
 
 class Schematic:
@@ -1853,17 +2244,55 @@ def probe_pins(lib_ids, project_dir=None):
             return pins_command(api, lib_ids, Path(tmp))
 
 
-def symbol_command(tables, directory):
-    """`kicaddy symbol`: write pin tables into project libraries, then load them through KiCad and print
-    their pin offsets. Exit status 1 on a bad table or a library KiCad does not load."""
+def copy_symbols(pairs, project_dir):
+    """[symbols.Copy] of `pairs` ([("Lib:Name", "library:name")]) on a probe server (as probe_pins, the project's
+    own libraries included): each source symbol as KiCad's SaveCopyOfDocument writes it, renamed, with the
+    symbols it is derived from under their own names."""
+    copies = []
+    project_dir = Path(project_dir).resolve()
+    with tempfile.TemporaryDirectory(prefix="kicaddy-copy-") as tmp:
+        tmp = Path(tmp)
+        symbols.probe_table(project_dir, tmp)
+        with _server(tmp, (project_dir,)) as api:
+            e, t = _proto.editor, _proto.types
+            api(_proto.project.CreateDocument(type=t.DOCTYPE_SCHEMATIC, path=str(tmp / "probe.kicad_sch")))
+            for source, target in pairs:
+                if source.count(":") != 1 or target.count(":") != 1:
+                    raise ValueError(f"--copy {source} {target}: give Library:Name twice")
+                library, name = source.split(":")
+                new_library, new_name = target.split(":")
+                runtime.wait_for_symbol_libraries(api, {library})
+                chain, current = [], name
+                while current:
+                    try:
+                        doc = api(_proto.project.OpenDocument(type=t.DOCTYPE_SYMBOL,
+                                                              path=f"{library}:{current}")).document
+                    except RuntimeError as err:
+                        raise ValueError(f"--copy: no symbol {library}:{current} ({err})") from None
+                    file = tmp / f"copy{len(copies)}_{len(chain)}.kicad_sym"
+                    api(e.SaveCopyOfDocument(document=doc, path=str(file), options=e.SaveOptions(overwrite=True)))
+                    api(_proto.project.CloseDocument(document=doc))
+                    block = symbols.symbol_blocks(file.read_text())[current]
+                    chain.append((current, block))
+                    current = symbols.extends(block)
+                copies.append(symbols.Copy(new_library, new_name, symbols.renamed(chain[0][1], name, new_name),
+                                           chain[:0:-1]))
+    return copies
+
+
+def symbol_command(tables, directory, copies=()):
+    """`kicaddy symbol`: write pin tables and symbols copied from other libraries (`copies`: (source, target)
+    "Library:Name" pairs) into project libraries, then load them through KiCad and print their pin offsets.
+    Exit status 1 on a bad table or copy, or a library KiCad does not load."""
     try:
         specs = [symbols.load(t) for t in tables]
-        for line in symbols.write(Path(directory).resolve(), specs):
+        copied = copy_symbols(copies, directory) if copies else []
+        for line in symbols.write(Path(directory).resolve(), specs, copied):
             print(line)
-    except (ValueError, OSError) as e:  # bad table, or a project file that cannot be read or written
+    except (ValueError, OSError, RuntimeError) as e:  # bad table or copy, unwritable file, no runtime, busy
         print(f"error: {e}")
         return 1
-    ids = [f"{s.library}:{s.name}" for s in specs]
+    ids = [f"{s.library}:{s.name}" for s in specs] + [f"{c.library}:{c.name}" for c in copied]
     try:
         found = probe_pins(ids, directory)
     except RuntimeError as e:
@@ -1874,6 +2303,29 @@ def symbol_command(tables, directory):
         print(f"KiCad did not load: {' '.join(missing)}")
         return 1
     return 0
+
+
+def board_command(path, dry_run=False, delete_extra=False, upgrade=False):
+    """`kicaddy board`: update a saved project's board from its schematic (Project.sync_board) on a server of
+    its own. Exit status 1 when KiCad reports an error, the board is in another release's format without
+    `upgrade`, or the project is busy."""
+    try:
+        root = runtime.project_root(path)
+        board = root.with_suffix(".kicad_pcb")
+        current = bootstrap.load_current()
+        foreign = board.exists() and saved_release(board, current["full_version"])
+        if foreign and not dry_run and not upgrade:
+            version, saved, ours = foreign
+            print(f"error: {board.name} is in file format {version}, saved by {saved}; a save rewrites it in that "
+                  f"of KiCad {ours}, which {saved} cannot open. Pass --upgrade when that is wanted, or --dry-run")
+            return 1
+        with _server(root.parent) as api:
+            lines, ok = Project.open(api, root).sync_board(dry_run, delete_extra)
+    except (ValueError, RuntimeError, bootstrap.SetupError) as e:  # no runtime, old KiCad, a busy project
+        print(f"error: {e}")
+        return 1
+    print("\n".join(lines))
+    return 0 if ok else 1
 
 
 def _arguments(extra=None):
@@ -1945,8 +2397,16 @@ if __name__ == "__main__":
             sys.exit(1)
         sys.exit(0 if found >= set(args.lib_ids) else 1)
     elif command == "symbol":
-        args = _arguments(lambda p: (p.add_argument("tables", nargs="+", type=Path, help="pin table JSON"),
+        args = _arguments(lambda p: (p.add_argument("tables", nargs="*", type=Path, help="pin table JSON"),
+                                     p.add_argument("--copy", nargs=2, action="append", default=[],
+                                                    metavar=("SOURCE", "TARGET")),
                                      p.add_argument("--dir", type=Path, required=True, help="project directory")))
-        sys.exit(symbol_command(args.tables, args.dir))
+        sys.exit(symbol_command(args.tables, args.dir, [tuple(c) for c in args.copy]))
+    elif command == "board":
+        args = _arguments(lambda p: (p.add_argument("path", help="project directory, .kicad_pro, or root .kicad_sch"),
+                                     p.add_argument("--dry-run", action="store_true"),
+                                     p.add_argument("--delete-extra", action="store_true"),
+                                     p.add_argument("--upgrade", action="store_true")))
+        sys.exit(board_command(args.path, args.dry_run, args.delete_extra, args.upgrade))
     else:
         print(__doc__)
