@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Minimal KiCad IPC API client: start a headless server, query it, shut it down.
 
-Verified against KiCad 10.99.0-6860-gbdd2930d2b (nightly AppImage).
+Verified against KiCad 10.99.0-6860-gbdd2930d2b and 10.99.0-7200-g88ed4ce40d (nightly AppImages).
 
 Requires `pynng`, `protobuf`, and Python bindings generated from the KiCad
 `api/proto` tree of the matching commit (see docs/02-ipc-protocol.md, "Client bindings").

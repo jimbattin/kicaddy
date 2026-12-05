@@ -4,6 +4,10 @@ Subject: `kicad-nightly-10.99.0.6860.gbdd2930d2b-x86_64.AppImage` (KiCad `10.99.
 `bdd2930d2be6000ed615d81deff253bbafd414bb`). Analysis date: 2026-11-21. Only this build and its matching source were
 used; no other KiCad installation.
 
+Later build: `10.99.0-7200-g88ed4ce40d` (2026-12-04). The plugin's design corpus and daemon check pass on it; its API
+differences from `6860` (forward and back annotation added, cross-probe moved to `kiapi.internal`) are in
+[03](03-command-reference.md#later-builds).
+
 ## Verdict
 
 The build is a workable base for headless, agent-driven schematic and PCB work using only the IPC API.
@@ -29,7 +33,7 @@ and no selection, view, or `RunAction` commands in headless mode. See [04-workfl
 |---|---|
 | [01-appimage-runtime.md](01-appimage-runtime.md) | What the AppImage contains, how to launch tools from it, configuration and library setup |
 | [02-ipc-protocol.md](02-ipc-protocol.md) | Transport, envelope, status codes, server modes, document model, items, commits, tasks, jobs, client bindings |
-| [03-command-reference.md](03-command-reference.md) | All 134 registered commands with headless availability; declared-but-unimplemented commands; creatable item types |
+| [03-command-reference.md](03-command-reference.md) | All 134 registered commands with headless availability; changes in later builds; declared-but-unimplemented commands; creatable item types |
 | [04-workflows.md](04-workflows.md) | Verified end-to-end recipes, behaviors that differ from what the protos suggest, and gaps |
 | [05-cropping-schematic-plots.md](05-cropping-schematic-plots.md) | Heuristic for cropping schematic plots to readable images (fit or tile), with results on four example designs |
 | [06-method-comparison-headphone-amp.md](06-method-comparison-headphone-amp.md) | Time and token cost of the KiCad IPC method against a free-choice method, on the same headphone-amp task |

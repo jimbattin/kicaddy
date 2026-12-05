@@ -132,15 +132,16 @@ Item-level calls add two layers inside an `AS_OK` response: `ItemRequestStatus` 
 Measured by sending every proto message type with an unparseable payload: a registered handler answers
 `AS_BAD_REQUEST` without running; an unregistered type answers `AS_UNHANDLED`.
 
-| Server state | Registered commands |
-|---|---|
-| Nothing open, or project only | 24 |
-| Schematic open | 72 |
-| Schematic and board open | 133 |
-| Plus a symbol open in the library editor | 134 |
-| Plus a footprint open | 134 (same commands, now also routed to the footprint) |
+| Server state | Registered commands | `10.99.0-7200` |
+|---|---|---|
+| Nothing open, or project only | 24 | 24 |
+| Schematic open | 72 | 73 |
+| Schematic and board open | 133 | 135 |
+| Plus a symbol open in the library editor | 134 | not probed |
+| Plus a footprint open | 134 (same commands, now also routed to the footprint) | not probed |
 
-The 134 exactly match the source's `registerHandler` calls.
+The 134 exactly match the source's `registerHandler` calls. The `7200` differences:
+[03](03-command-reference.md#later-builds).
 
 ## Documents
 
@@ -327,9 +328,10 @@ mkdir gen
     --python_out=gen --pyi_out=gen $(find kicad-src/api/proto -name '*.proto')
 ```
 
-- 27 proto files; versions used: `pynng` 0.9.0, `protobuf` 7.36.2, `grpcio-tools` 1.85.3.
-- Generated modules sit in top-level packages `common`, `board`, and `schematic`, because the protos import each
-  other by those paths. They need their own directory on `sys.path`.
+- 27 proto files (42 in `10.99.0-7200`); versions used: `pynng` 0.9.0, `protobuf` 7.36.2, `grpcio-tools` 1.85.3.
+- Generated modules sit in top-level packages `common`, `board`, and `schematic` (from `10.99.0-7200` also
+  `internal`, `mdw`, and `workspace`), because the protos import each other by those paths. They need their own
+  directory on `sys.path`.
 - Module paths follow `.proto` file paths, not protobuf packages:
   - `kiapi.common.tasks` is `common.tasks_pb2`.
   - `RuleSeverity` and `ItemRequestStatus` are in `common.types.base_types_pb2`, not `enums_pb2`.

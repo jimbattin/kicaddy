@@ -4,6 +4,26 @@ All 134 commands with a handler in build `10.99.0-6860-gbdd2930d2b`, from two so
 `registerHandler<Request, Response>` calls in the source at commit `bdd2930d2b`, and a probe of the running headless
 server with every message type in the protos.
 
+## Later builds
+
+`10.99.0-7200-g88ed4ce40d` (2026-12-04), same probe with nothing open, a schematic, then a board (the library
+editors not probed): 24, 73, and 135 registered commands, against 24, 72, and 133 on `6860`.
+
+- Added: `UpdateSchematicFromBoard` (with a schematic) and `UpdateBoardFromSchematic` (with both):
+  [Annotation](#annotation), both usable headless.
+- Moved: the [cross-probe](#cross-probe) messages, `FocusOnItem` included, from `kiapi.common.commands` to
+  `kiapi.internal`. Same handlers; `SyncSelection` and `HighlightNets` still answer `AS_UNIMPLEMENTED` headless.
+- New proto files without a handler: `internal/annotation.proto` (`GenerateNetlistRequest`,
+  `RelinkFootprintsRequest`: `AS_UNHANDLED`); `workspace/workspace_types.proto` and 12 `mdw/*.proto` files (parts,
+  BOM, revisions, lifecycle, locking, reviews, shared libraries) with their own `MdwRequest` envelope, a
+  workspace-backend protocol rather than editor commands **[inference]**.
+- Changed messages: `SchematicPin` gains `number_display` (`SchematicPinNumberDisplay`: all, first, first and
+  count, icon only, first and icon) and `stack_icon_on_name`; ERC error type `ERCET_LIB_PART_NOT_RELEASED`;
+  `ReferenceImage.opacity` becomes `optional`.
+
+kicaddy uses none of the changed messages: its corpus (`tools/corpus.py`, 10/10) and `tools/daemon_check.py`
+(72/72) pass on this build with kicaddy 0.5.10.
+
 ## Reading the tables
 
 | Column | Meaning |
@@ -233,13 +253,24 @@ Package `kiapi.board.jobs` · `api/proto/board/board_jobs.proto`
 
 ### Cross-probe
 
-Package `kiapi.common.commands` · `api/proto/common/commands/cross_probe_commands.proto`
+Package `kiapi.common.commands` · `api/proto/common/commands/cross_probe_commands.proto`; from `10.99.0-7200`,
+package `kiapi.internal` · `api/proto/internal/cross_probe_commands.proto`, same handlers.
 
 | Request | Response | Needs | Headless | Live | Notes |
 |---|---|---|---|---|---|
 | `CrossProbeAnnounce` | `CrossProbeAnnounceResponse` | sch, pcb | yes |  | Internal (standalone-editor cross-probing). |
-| `SyncSelection` | `SyncSelectionResponse` | sch, pcb | **no** |  | Cross-probe. |
-| `HighlightNets` | `HighlightNetsResponse` | sch, pcb | **no** |  | Cross-probe. |
+| `SyncSelection` | `SyncSelectionResponse` | sch, pcb | **no** |  | Cross-probe. `AS_UNIMPLEMENTED` observed on `10.99.0-7200`. |
+| `HighlightNets` | `HighlightNetsResponse` | sch, pcb | **no** |  | Cross-probe. `AS_UNIMPLEMENTED` observed on `10.99.0-7200`. |
+
+### Annotation
+
+Package `kiapi.common.commands` · `api/proto/common/commands/annotation_commands.proto`. Not in this build: from
+`10.99.0-7200`, exercised there.
+
+| Request | Response | Needs | Headless | Live | Notes |
+|---|---|---|---|---|---|
+| `UpdateBoardFromSchematic` | `ForwardAnnotationResponse` | sch, pcb | yes | ✔ | "Update PCB from schematic" without a netlist file. `ForwardAnnotationSettings`: `match_mode` (`AMM_UUID`, `AMM_REFERENCE`), `dry_run`, `delete_extra_footprints`, `update_footprints`, `transfer_groups`, `override_locks`, `update_fields`, `remove_extra_fields`. NE555 blinker on a new board: `new_footprint_count` 1 (U1, its one symbol with a footprint), `error_count` 8 (`No footprint defined for symbol …` lines in `report`); the saved board held U1. |
+| `UpdateSchematicFromBoard` | `BackAnnotationResponse` | sch | yes | ✔ | Back-annotation. `BackAnnotationSettings`: `dry_run`, update footprints, values, net names, attributes, other fields; unit and pin swaps; `reference_mode` (`BARM_UPDATE_REFERENCES`, `BARM_RELINK_FOOTPRINTS`). Dry run on the NE555 pair above: `change_count` 0. |
 
 ## Declared in the protos, no handler
 
@@ -255,7 +286,7 @@ open, and have no `registerHandler` call in the source.
 | `DeleteLibraryTableEntry` | `kiapi.common.commands` | |
 | `SearchLibraries` | `kiapi.common.commands` | No server-side search. `GetLibraryItems` lists names per library for client-side matching. |
 | `RefreshEditor` | `kiapi.common.commands` | |
-| `FocusOnItem` | `kiapi.common.commands` | `FocusOnItems` exists, GUI only. |
+| `FocusOnItem` | `kiapi.common.commands` (`kiapi.internal` from `10.99.0-7200`) | `FocusOnItems` exists, GUI only. |
 
 ## Item types accepted by `CreateItems` and `UpdateItems`
 

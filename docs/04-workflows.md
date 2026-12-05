@@ -261,7 +261,10 @@ share a row marked `DNP`.
 
 ### Create and populate from the schematic
 
-No single "update PCB from schematic" command; the route is a netlist file:
+No single "update PCB from schematic" command in this build; the route is a netlist file. `10.99.0-7200` adds one,
+`UpdateBoardFromSchematic`, and back-annotation, `UpdateSchematicFromBoard` ([03](03-command-reference.md#annotation)).
+
+On this build:
 
 ```python
 pcb = call(project.CreateDocument(type=types.DOCTYPE_PCB, path="/abs/blinky.kicad_pcb")).document
@@ -400,7 +403,7 @@ Not provided by the API in this build, headless:
 | Area | Missing | What exists instead |
 |---|---|---|
 | Routing | No interactive router or autorouter command | Raw `Track`, `Arc`, `Via` creation; `RunBoardJobExportSpecctraDsn` and `ImportSpecctraSession` for an external autorouter (registered, not exercised) |
-| Schematic → board sync | No one-step update, no back-annotation | Netlist export job, then `ImportNetlist` |
+| Schematic → board sync | No one-step update, no back-annotation (both added in `10.99.0-7200`: [03](03-command-reference.md#annotation)) | Netlist export job, then `ImportNetlist` |
 | Annotation | No "annotate schematic" command | `reference` on `PlaceSymbolFromLibrary`; editing `reference_field` (not exercised; kicaddy removes and places instead) |
 | Stackup | `UpdateBoardStackup` has no handler | `GetBoardStackup`, `SetBoardEnabledLayers`, design-rule and netclass setters |
 | Library tables | No list, add, update, delete, or search | Edit the table files before `CreateDocument` (project rows are read only when the document opens; `ReloadLibrary` does not add them); `GetLibraryItems` |
